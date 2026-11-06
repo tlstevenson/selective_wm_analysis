@@ -186,7 +186,7 @@ __sess_independent_ranges = {
              'DLS': [[0,3339.6], [3339.7,3395.1], [3395.2,3418.9], [3419,3427], [3427.1]],
              'TS': [[0,2974], [2974.1,3262.5], [3262.7,3339.7], [3339.8,3349.5], [3349.6,3362], [3362.1,3485.1], [3485.2]]},
     130066: {'DMS': [0,2940], 'TS': [[0,2927.4], [2927.5,2965], [2965.2,3519.4], [3519.5]]},
-    130075: {'PL': [[0,760], [760.3]]},
+    130075: {'PL': [[0,760], [760.3]]}, #,1773], [1773.1,2106.5], [2106.7
     130083: {'DMS-L': [[0,3910], [3910.2]], 'TS-L': [[0,296.8], [296.9]]},
     130128: {'DMS-L': [[0,764.8], [764.9,2252.2], [2252.3,2622.8], [2623,2844.4], [2844.6,2945.1], [2945.3,3039.7], [3039.8,3158.7], [3158.8]],
              'DMS-R': [[0,3103.8], [3103.9,3162.4], [3162.6,3264.3]], 'TS-L': [[0,3006.4], [3006.6,3052.7], [3457]], 'TS-R': [[0,2680.5], [2680.7,2912]]},
@@ -277,8 +277,11 @@ default_preferred_ligs = ['490', '465']
 def load_fp_data(loc_db, subj_sess_ids, isos=None, ligs=None, reload=False, traditional_fit=False, baseline_iso_fit=False, band_iso_fit=False,
                  baseline_band_iso_fit=True, irls_fit=False, baseline_irls_fit=False, tilt_t=False, pre_lpf=10, baseline_lpf=0.0005, iso_bands=[[0,0.5], [0.5,5], [5]],
                  allow_neg_coeffs=False, ignore_sess_start=True, interp_reg_coeffs=False, reprocess=False, save_processed_signals=True,
-                 clear_saved_processed_signals=False):
-    ''' Loads and processes fiber photometry data, optionally choosing which wavelengths are ligand and isosbestic.'''
+                 clear_saved_processed_signals=False, fit_piecewise=False, fit_baseline_piecewise=False, piecewise_window=1000,
+                 piecewise_stride=None, piecewise_smooth=True):
+    ''' Loads and processes fiber photometry data, optionally choosing which wavelengths are ligand and isosbestic.
+        Piecewise fits use piecewise_window seconds per window (default 1000 s), optionally after subtracting each signal's lowpass baseline.
+        piecewise_stride is in seconds (None uses half a window); piecewise_smooth enables normalized Hann tapers.'''
 
     start = time.perf_counter()
 
@@ -310,6 +313,13 @@ def load_fp_data(loc_db, subj_sess_ids, isos=None, ligs=None, reload=False, trad
 
     if baseline_irls_fit:
         requested_signal_keys += ['fitted_baseline_irls_iso', 'dff_iso_baseline_irls']
+
+    if fit_piecewise:
+        requested_signal_keys += ['fitted_piecewise_iso', 'dff_iso_piecewise']
+
+    if fit_baseline_piecewise:
+        requested_signal_keys += ['baseline_lig', 'baseline_iso', 'baseline_corr_lig',
+                                  'baseline_corr_iso', 'fitted_baseline_piecewise_iso', 'dff_iso_baseline_piecewise']
 
     requested_signal_keys = set(requested_signal_keys)
 
@@ -346,7 +356,10 @@ def load_fp_data(loc_db, subj_sess_ids, isos=None, ligs=None, reload=False, trad
                                    info['independent_ranges'] != __sess_independent_ranges.get(sess_id, None) or
                                    info['dropouts'] != __sess_dropouts.get(sess_id, None) or
                                    info['pre_lpf'] != pre_lpf or
-                                   (info['baseline_lpf'] != baseline_lpf and (baseline_iso_fit or baseline_band_iso_fit)) or
+                                   (info['baseline_lpf'] != baseline_lpf and (baseline_iso_fit or baseline_band_iso_fit or baseline_irls_fit or fit_baseline_piecewise)) or
+                                   (info.get('piecewise_window') != piecewise_window and (fit_piecewise or fit_baseline_piecewise)) or
+                                   (info.get('piecewise_stride') != piecewise_stride and (fit_piecewise or fit_baseline_piecewise)) or
+                                   (info.get('piecewise_smooth') != piecewise_smooth and (fit_piecewise or fit_baseline_piecewise)) or
                                    (info['iso_bands'] != iso_bands and (band_iso_fit or baseline_band_iso_fit)) or
                                    (info['tilt_t'] != tilt_t and (traditional_fit or band_iso_fit)) or
                                    info['allow_neg_coeffs'] != allow_neg_coeffs) or reprocess
@@ -410,7 +423,10 @@ def load_fp_data(loc_db, subj_sess_ids, isos=None, ligs=None, reload=False, trad
                                                         tilt_t=tilt_t, irls_fit=irls_fit, baseline_irls_fit=baseline_irls_fit,
                                                         allow_neg_coeffs=allow_neg_coeffs,
                                                         ignore_sess_start=ignore_sess_start,
-                                                        interp_reg_coeffs=interp_reg_coeffs)
+                                                        interp_reg_coeffs=interp_reg_coeffs,
+                                                        fit_piecewise=fit_piecewise, fit_baseline_piecewise=fit_baseline_piecewise,
+                                                        piecewise_window=piecewise_window, piecewise_stride=piecewise_stride,
+                                                        piecewise_smooth=piecewise_smooth)
 
                 if force_reprocess:
                     region_processed.clear()
@@ -433,6 +449,9 @@ def load_fp_data(loc_db, subj_sess_ids, isos=None, ligs=None, reload=False, trad
                 'dropouts': __sess_dropouts.get(sess_id, None),
                 'pre_lpf': pre_lpf,
                 'baseline_lpf': baseline_lpf,
+                'piecewise_window': piecewise_window if (fit_piecewise or fit_baseline_piecewise) else None,
+                'piecewise_stride': piecewise_stride if (fit_piecewise or fit_baseline_piecewise) else None,
+                'piecewise_smooth': piecewise_smooth if (fit_piecewise or fit_baseline_piecewise) else None,
                 'iso_bands': iso_bands,
                 'tilt_t': tilt_t,
                 'allow_neg_coeffs': allow_neg_coeffs}
@@ -447,7 +466,8 @@ def load_fp_data(loc_db, subj_sess_ids, isos=None, ligs=None, reload=False, trad
                 fp_data[subj_id][sess_id]['processed_signals'] = sess_processed
 
             # recompute z-scores since those are easy to recompute so not necessary to persist
-            all_signals = ['dff_iso', 'dff_iso_baseline', 'dff_iso_fband', 'dff_iso_baseline_fband', 'dff_iso_irls', 'dff_iso_baseline_irls']
+            all_signals = ['dff_iso', 'dff_iso_baseline', 'dff_iso_fband', 'dff_iso_baseline_fband', 'dff_iso_irls', 'dff_iso_baseline_irls',
+                           'dff_iso_piecewise', 'dff_iso_baseline_piecewise']
             for region in subj_regions:
                 region_processed = sess_processed[region]
 
@@ -461,9 +481,13 @@ def load_fp_data(loc_db, subj_sess_ids, isos=None, ligs=None, reload=False, trad
 def get_all_processed_signals(raw_lig, raw_iso, t, subj_id=None, sess_id=None, region=None, trial_start_ts=None, traditional_fit=False,
                               pre_lpf=10, baseline_lpf=0.0005, tilt_t=False, baseline_iso_fit=False, band_iso_fit=False, irls_fit=False,
                               baseline_irls_fit=False, baseline_band_iso_fit=True, iso_bands=[[0,0.5], [0.5,5], [5]], allow_neg_coeffs=False,
-                              ignore_sess_start=True, interp_reg_coeffs=False):
+                              ignore_sess_start=True, interp_reg_coeffs=False, fit_piecewise=False, fit_baseline_piecewise=False,
+                              piecewise_window=1000, piecewise_stride=None, piecewise_smooth=True):
     ''' Gets all possible processed signals and intermediaries for the given raw signals.
-        Will check to see if any signals should be excluded. Also will also optionally exclude signals before and after the behavior.'''
+        Will check to see if any signals should be excluded. Also will also optionally exclude signals before and after the behavior.
+        Piecewise fits use piecewise_window seconds per window (default 1000 s), rounded to samples using the sampling rate.
+        The rounded window must contain at least two samples. Baseline piecewise fitting first subtracts each signal's lowpass baseline.
+        piecewise_stride is in seconds (None uses half a window); piecewise_smooth enables normalized Hann tapers.'''
 
     # initialize signal variables
     # make a copy of raw signals to handle dropouts
@@ -473,7 +497,7 @@ def get_all_processed_signals(raw_lig, raw_iso, t, subj_id=None, sess_id=None, r
     filtered_lig = empty_signal.copy()
     filtered_iso = empty_signal.copy()
 
-    if baseline_iso_fit or baseline_band_iso_fit:
+    if baseline_iso_fit or baseline_band_iso_fit or baseline_irls_fit or fit_baseline_piecewise:
         baseline_lig = empty_signal.copy()
         baseline_iso = empty_signal.copy()
         baseline_corr_lig = empty_signal.copy()
@@ -525,6 +549,20 @@ def get_all_processed_signals(raw_lig, raw_iso, t, subj_id=None, sess_id=None, r
     else:
         fitted_baseline_irls_iso = None
         dff_iso_baseline_irls = None
+
+    if fit_piecewise:
+        fitted_piecewise_iso = empty_signal.copy()
+        dff_iso_piecewise = empty_signal.copy()
+    else:
+        fitted_piecewise_iso = None
+        dff_iso_piecewise = None
+
+    if fit_baseline_piecewise:
+        fitted_baseline_piecewise_iso = empty_signal.copy()
+        dff_iso_baseline_piecewise = empty_signal.copy()
+    else:
+        fitted_baseline_piecewise_iso = None
+        dff_iso_baseline_piecewise = None
 
     iso_fit_info = {'traditional': [], 'baseline': [], 'fband': [], 'baseline_fband': []}
 
@@ -630,7 +668,7 @@ def get_all_processed_signals(raw_lig, raw_iso, t, subj_id=None, sess_id=None, r
                 dff_iso[start_idx:end_idx] = sub_dff_iso
 
             # Remove the signal baselines before calculating dF/F
-            if baseline_iso_fit or baseline_band_iso_fit or baseline_irls_fit:
+            if baseline_iso_fit or baseline_band_iso_fit or baseline_irls_fit or fit_baseline_piecewise:
 
                 sub_baseline_lig = fp_utils.filter_signal(sub_raw_lig, baseline_lpf, sr, use_multiscale_pad=False)
                 sub_baseline_iso = fp_utils.filter_signal(sub_raw_iso, baseline_lpf, sr, use_multiscale_pad=False)
@@ -675,6 +713,15 @@ def get_all_processed_signals(raw_lig, raw_iso, t, subj_id=None, sess_id=None, r
                     fitted_baseline_irls_iso[start_idx:end_idx] = sub_fitted_baseline_irls_iso
                     dff_iso_baseline_irls[start_idx:end_idx] = sub_dff_iso_baseline_irls
 
+                if fit_baseline_piecewise:
+                    sub_fitted_baseline_piecewise_iso = fp_utils.fit_signal_piecewise(sub_baseline_corr_iso, sub_baseline_corr_lig, sr,
+                                                                                   window=piecewise_window, stride=piecewise_stride,
+                                                                                   smooth=piecewise_smooth, allow_neg_coeffs=allow_neg_coeffs)
+                    sub_dff_iso_baseline_piecewise = ((sub_baseline_corr_lig - sub_fitted_baseline_piecewise_iso)/(sub_baseline_lig + sub_fitted_baseline_piecewise_iso)) * 100
+
+                    fitted_baseline_piecewise_iso[start_idx:end_idx] = sub_fitted_baseline_piecewise_iso
+                    dff_iso_baseline_piecewise[start_idx:end_idx] = sub_dff_iso_baseline_piecewise
+
             if band_iso_fit:
                 sub_fitted_fband_iso, fit_info = fp_utils.fit_signal(sub_filt_iso, sub_filt_lig, t[start_idx:end_idx],
                                                               vary_t=tilt_t, fit_bands=True, f_bands=iso_bands, allow_neg_coeffs=allow_neg_coeffs,
@@ -695,6 +742,15 @@ def get_all_processed_signals(raw_lig, raw_iso, t, subj_id=None, sess_id=None, r
                 fitted_irls_iso[start_idx:end_idx] = sub_fitted_irls_iso
                 dff_iso_irls[start_idx:end_idx] = sub_dff_iso_irls
 
+            if fit_piecewise:
+                sub_fitted_piecewise_iso = fp_utils.fit_signal_piecewise(sub_filt_iso, sub_filt_lig, sr,
+                                                                      window=piecewise_window, stride=piecewise_stride,
+                                                                      smooth=piecewise_smooth, allow_neg_coeffs=allow_neg_coeffs)
+                sub_dff_iso_piecewise = ((sub_filt_lig - sub_fitted_piecewise_iso)/sub_fitted_piecewise_iso) * 100
+
+                fitted_piecewise_iso[start_idx:end_idx] = sub_fitted_piecewise_iso
+                dff_iso_piecewise[start_idx:end_idx] = sub_dff_iso_piecewise
+
     return {'raw_lig': tmp_raw_lig,
             'raw_iso': tmp_raw_iso,
             'filtered_lig': filtered_lig,
@@ -709,12 +765,16 @@ def get_all_processed_signals(raw_lig, raw_iso, t, subj_id=None, sess_id=None, r
             'fitted_baseline_fband_iso': fitted_baseline_fband_iso,
             'fitted_irls_iso': fitted_irls_iso,
             'fitted_baseline_irls_iso': fitted_baseline_irls_iso,
+            'fitted_piecewise_iso': fitted_piecewise_iso,
+            'fitted_baseline_piecewise_iso': fitted_baseline_piecewise_iso,
             'dff_iso': dff_iso,
             'dff_iso_baseline': dff_iso_baseline,
             'dff_iso_fband': dff_iso_fband,
             'dff_iso_baseline_fband': dff_iso_baseline_fband,
             'dff_iso_irls': dff_iso_irls,
             'dff_iso_baseline_irls': dff_iso_baseline_irls,
+            'dff_iso_piecewise': dff_iso_piecewise,
+            'dff_iso_baseline_piecewise': dff_iso_baseline_piecewise,
             'iso_fit_info': iso_fit_info}
 
 # %% Analysis Methods
@@ -941,7 +1001,8 @@ def calc_iqr_multiple(table, group_by_cols, parameters):
 # %% Plotting Methods
 
 def view_processed_signals(processed_signals, t, dec=10, title='Full Signals', vert_marks=[], plot_traditional=True, plot_baseline=True,
-                           plot_fband=True, plot_baseline_fband=True, plot_irls=False, plot_baseline_irls=False, t_min=0, t_max=np.inf, region_order=None):
+                           plot_fband=True, plot_baseline_fband=True, plot_piecewise=True, plot_baseline_piecewise=True, plot_irls=False,
+                           plot_baseline_irls=False, t_min=0, t_max=np.inf, region_order=None):
 
     regions = list(processed_signals.keys())
 
@@ -968,13 +1029,13 @@ def view_processed_signals(processed_signals, t, dec=10, title='Full Signals', v
             'legend_loc': 'center right',
             'signals': [
                 {'key': 'raw_lig', 'label': 'Raw Lig', 'color': 'C0', 'alpha': 0.5},
-                {'key': 'baseline_lig', 'label': 'Lig Baseline', 'color': 'C0', 'linestyle': '--', 'enabled': plot_baseline or plot_baseline_fband},
+                {'key': 'baseline_lig', 'label': 'Lig Baseline', 'color': 'C0', 'linestyle': '--', 'enabled': plot_baseline or plot_baseline_fband or plot_baseline_piecewise},
                 {'key': 'raw_iso', 'label': 'Raw Iso', 'color': 'C1', 'alpha': 0.5},
-                {'key': 'baseline_iso', 'label': 'Iso Baseline', 'color': 'C1', 'linestyle': '--', 'enabled': plot_baseline or plot_baseline_fband}
+                {'key': 'baseline_iso', 'label': 'Iso Baseline', 'color': 'C1', 'linestyle': '--', 'enabled': plot_baseline or plot_baseline_fband or plot_baseline_piecewise}
             ]
         })
 
-    if plot_traditional or plot_fband or plot_irls:
+    if plot_traditional or plot_fband or plot_irls or plot_piecewise:
         panels.append({
                 'title': 'Iso Fit Signals',
                 'ylabel': 'Fluorescent Signal (V)',
@@ -983,11 +1044,12 @@ def view_processed_signals(processed_signals, t, dec=10, title='Full Signals', v
                     {'key': 'filtered_lig', 'label': 'Filtered Lig', 'alpha': 0.5},
                     {'key': 'fitted_iso', 'label': 'Fitted Iso', 'alpha': 0.5, 'enabled': plot_traditional},
                     {'key': 'fitted_fband_iso', 'label': 'Fitted F-band Iso', 'alpha': 0.5, 'enabled': plot_fband},
-                    {'key': 'fitted_irls_iso', 'label': 'Fitted IRLS Iso', 'alpha': 0.5, 'enabled': plot_irls}
+                    {'key': 'fitted_irls_iso', 'label': 'Fitted IRLS Iso', 'alpha': 0.5, 'enabled': plot_irls},
+                    {'key': 'fitted_piecewise_iso', 'label': 'Fitted Piecewise Iso', 'alpha': 0.5, 'enabled': plot_piecewise}
                 ]
             })
 
-    if plot_baseline or plot_baseline_fband or plot_baseline_irls:
+    if plot_baseline or plot_baseline_fband or plot_baseline_irls or plot_baseline_piecewise:
         panels.append({
                 'title': 'Baseline Subtracted Signals',
                 'ylabel': 'Fluorescent Signal (dV)',
@@ -997,7 +1059,8 @@ def view_processed_signals(processed_signals, t, dec=10, title='Full Signals', v
                     {'key': 'baseline_corr_iso', 'label': 'Baseline Corrected Iso', 'alpha': 0.5},
                     {'key': 'fitted_baseline_iso', 'label': 'Fitted Baseline Corrected Iso', 'alpha': 0.5, 'enabled': plot_baseline},
                     {'key': 'fitted_baseline_fband_iso', 'label': 'Fitted Baseline F-band Iso', 'alpha': 0.5, 'enabled': plot_baseline_fband},
-                    {'key': 'fitted_baseline_irls_iso', 'label': 'Fitted Baseline IRLS Iso', 'alpha': 0.5, 'enabled': plot_baseline_irls}
+                    {'key': 'fitted_baseline_irls_iso', 'label': 'Fitted Baseline IRLS Iso', 'alpha': 0.5, 'enabled': plot_baseline_irls},
+                    {'key': 'fitted_baseline_piecewise_iso', 'label': 'Fitted Baseline Piecewise Iso', 'alpha': 0.5, 'enabled': plot_baseline_piecewise}
                 ]
             })
 
@@ -1012,6 +1075,8 @@ def view_processed_signals(processed_signals, t, dec=10, title='Full Signals', v
                 {'key': 'dff_iso_baseline_fband', 'label': 'Baseline F-band dF/F', 'alpha': 0.5, 'enabled': plot_baseline_fband},
                 {'key': 'dff_iso_irls', 'label': 'IRLS dF/F', 'alpha': 0.5, 'enabled': plot_irls},
                 {'key': 'dff_iso_baseline_irls', 'label': 'Baseline IRLS dF/F', 'alpha': 0.5, 'enabled': plot_baseline_irls},
+                {'key': 'dff_iso_piecewise', 'label': 'Piecewise dF/F', 'alpha': 0.5, 'enabled': plot_piecewise},
+                {'key': 'dff_iso_baseline_piecewise', 'label': 'Baseline Piecewise dF/F', 'alpha': 0.5, 'enabled': plot_baseline_piecewise},
 
             ]
         })

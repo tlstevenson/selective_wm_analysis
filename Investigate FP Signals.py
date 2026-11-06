@@ -40,6 +40,10 @@ allow_neg_coeffs = False
 
 bands = [[0,0.5], [0.5,5], [5]]
 
+piecewise_window = [500, 200, 50]
+piecewise_stride = [100, 50, 25]
+piecewise_smooth = True
+
 #sess_ids = {180: [101447]}
 #sess_ids = {191: [101617]}
 
@@ -55,7 +59,7 @@ bands = [[0,0.5], [0.5,5], [5]]
 
 # sess_ids = {subj: [sess for sess in sess_ids[subj] if sess in fpah.__sess_dropouts] for subj in subj_ids}
 
-sess_ids = {422: [130182]}
+sess_ids = {235: [129820], 421: [129809, 130075], 419: [129852]}
 # sess_ids = {237: [124598, 124771, 124940, 124950, 124973, 125128, 125155, 125179],
 #  238: [124607, 125109, 125146],
 #  274: [118992, 119187],
@@ -77,12 +81,13 @@ for subj_id in sess_ids.keys():
     for sess_id in sess_ids[subj_id]:
         fp_data, implant_info = fpah.load_fp_data(wm_loc_db, {subj_id: [sess_id]}, traditional_fit=True, baseline_iso_fit=True, band_iso_fit=False,
                                                   baseline_band_iso_fit=True, irls_fit=False, baseline_irls_fit=False, tilt_t=False, reload=reload,
-                                                  save_processed_signals=False) #allow_neg_coeffs=allow_neg_coeffs, iso_bands=bands, baseline_lpf=baseline_lpf,
+                                                  save_processed_signals=False, fit_piecewise=False, fit_baseline_piecewise=True,
+                                                  piecewise_window=piecewise_window, piecewise_stride=piecewise_stride, piecewise_smooth=piecewise_smooth) #allow_neg_coeffs=allow_neg_coeffs, iso_bands=bands, baseline_lpf=baseline_lpf,
         t = fp_data[subj_id][sess_id]['time']
 
         fpah.view_processed_signals(fp_data[subj_id][sess_id]['processed_signals'], t, t_min=sub_t[0], t_max=sub_t[1], dec=dec,
                                     title=gen_title.format(subj_id, sess_id), plot_traditional=True, plot_baseline=True, plot_fband=False,
-                                    plot_baseline_fband=True, plot_irls=True, plot_baseline_irls=False)
+                                    plot_baseline_fband=True, plot_irls=False, plot_baseline_irls=False, plot_piecewise=True, plot_baseline_piecewise=True)
 
         plt.show()
 
@@ -118,7 +123,7 @@ for subj_id in sess_ids.keys():
 #             db_access.update_fp_time_data(subj_id, sess_id, region, time_data)
 
 #         completed_sess.append(sess_id)
-        
+
 
 # %% define plotting routine
 
