@@ -31,12 +31,12 @@ import re
 
 protocol = 'BanditTasks' #'ClassicRLTasks'
 stage_name = 'twoArmBandit'
-n_back = 20
+n_back = np.inf
 fp_sess_only = False
 active_subjects_only = True
 reload = False
-date_start = '2026-09-06'
-date_end = '2026-09-23'
+date_start = '2026-09-06' # '2026-10-15' # '2026-09-06'
+date_end = '2026-10-30' # '2026-12-07' # '2026-09-23'
 exclude_subjs = []
 
 if active_subjects_only:
@@ -88,128 +88,231 @@ bbh.make_trial_hist_labels(all_sess, rew_rate_n_back)
 bbh.make_rew_hist_labels(all_sess, rew_rate_n_back)
 all_sess['n_rew_hist'] = all_sess['rew_hist'].apply(lambda x: np.nansum(x))
 
-all_sess_resp = all_sess[all_sess['choice'] != 'none']
-
 block_rate_sess_ids = all_sess.groupby('block_prob')['sessid'].agg('unique').to_dict()
 block_rate_sess_ids['All'] = all_sess['sessid'].unique()
 block_rates = list(block_rate_sess_ids.keys())
 
 bah.get_bandit_trial_outcome(all_sess)
 
-# %% Calculate licking durations
+# Calculate previous session reward rate
+
+session_keys = ['subjid', 'sessid']
+sess_block_probs = (all_sess[['subjid', 'sessid', 'trial', 'block_prob']]
+                    .sort_values('trial')
+                    .groupby(session_keys)['block_prob']
+                    .first()
+                    .reset_index())
+
+prev_block_prob = sess_block_probs.groupby('subjid')['block_prob'].shift()
+# Count each run through the current session, then shift that count to the next session.
+block_prob_run = sess_block_probs['block_prob'].ne(prev_block_prob).fillna(True).cumsum()
+run_length = sess_block_probs.groupby(['subjid', block_prob_run]).cumcount() + 1
+run_length = run_length.where(sess_block_probs['block_prob'].notna(), 0)
+
+sess_block_probs['block_prob_prev_sess'] = prev_block_prob
+sess_block_probs['num_prev_block_prob_sess'] = run_length.groupby(sess_block_probs['subjid']).shift(fill_value=0)
+sess_block_probs = sess_block_probs.set_index(session_keys)
+
+trial_block_history = all_sess[session_keys].join(sess_block_probs[['block_prob_prev_sess', 'num_prev_block_prob_sess']], on=session_keys)
+trial_prev_block_prob = trial_block_history['block_prob_prev_sess'].astype(object)
+all_sess['block_prob_prev_sess'] = trial_prev_block_prob.where(trial_prev_block_prob.notna(), None)
+all_sess['num_prev_block_prob_sess'] = trial_block_history['num_prev_block_prob_sess']
+
+# Calculate licking durations
 
 all_trial_start_ts = bah.get_beh_trial_start_ts(all_sess)
 
 bah.calc_lick_duration(all_sess, all_trial_start_ts)
+bah.calc_action_cpoke_latency(all_sess, all_trial_start_ts)
+
+all_sess['cpoke_out_latency'] = (all_sess['cpoke_out_time'] - all_sess['response_cue_time']).astype('float64')
+all_sess['cpoke_out_to_response'] = (all_sess['response_time'] - all_sess['cpoke_out_time']).astype('float64')
+all_sess['next_cpoke_in_latency'] = all_sess['next_cpoke_in_latency'].astype('float64')
+all_sess['RT'] = all_sess['RT'].astype('float64')
+
+all_sess_resp = all_sess[all_sess['choice'] != 'none']
+
 
 # %% Analyze licking durations
 
-plot_ind_subjects = False
+plot_comb_genotypes = False
+plot_ind_subjects = True
+plot_ind_subj_mean = True
+plot_block_history = False
+sep_stay_switch_outcome = False
 
-plot_cols = [('lick_dur', 'Lick Duration', 'Lick Duration (s)')]
-             # ('next_action_cpoke_in_latency', 'Next Action Cpoke Latency', 'Cpoke Latency (s)'),
-             # ('next_cpoke_in_latency', 'Next Cport On Cpoke Latency', 'Cpoke Latency (s)'),
-             # ('cpoke_out_to_response', 'Cpoke Out to Response', 'Response Latency (s)'),
-             # ('RT', 'Cue to Response', 'Response Latency (s)')]
+# The last value controls whether trial outcomes are plotted separately.
+plot_cols = [
+             ('lick_dur', 'Lick Duration', 'Lick Duration (s)', True),
+             ('next_action_cpoke_in_latency', 'Action End to Next Cpoke Latency', 'Cpoke Latency (s)', True),
+             ('next_cpoke_in_latency', 'Next Cport On to Cpoke Latency', 'Cpoke Latency (s)', True),
+             # ('RT', 'Cue to Response', 'Response Latency (s)', True),
+             # ('cpoke_out_to_response', 'Cpoke Out to Response', 'Response Latency (s)', False),
+             # ('cpoke_out_latency', 'Cue to Cpoke Out', 'Poke Out Latency (s)', False)
+             ]
 
 rew_hist_vals = np.arange(rew_rate_n_back+1)
 hist_col = 'n_rew_hist'
 
-for (plot_col, col_title, col_ylabel) in plot_cols:
+block_plot_columns = [('{} Block'.format(br), np.flatnonzero(all_sess['sessid'].isin(block_rate_sess_ids[br])))
+                      for br in block_rates]
+if plot_block_history:
+    block_plot_columns = []
+    block_history_cols = ['block_prob', 'block_prob_prev_sess', 'num_prev_block_prob_sess']
+    for (br, prev_br, n_prev), trial_indices in all_sess.groupby(block_history_cols, observed=True).indices.items():
+        session_label = 'session' if n_prev == 1 else 'sessions'
+        block_title = '{} Block\nAfter {} {} at {}'.format(br, n_prev, session_label, prev_br)
+        block_plot_columns.append((block_title, trial_indices))
+
+n_block_cols = len(block_plot_columns)
+
+for (plot_col, col_title, col_ylabel, split_by_outcome) in plot_cols:
+
+    # if not splitting by outcome, overwrite the outcome_type column in a copy with 'all outcomes'
+    plot_data = all_sess if split_by_outcome else all_sess.assign(outcome_type='all outcomes')
 
     # all subjects by choice
-    plot_outcomes = np.unique(all_sess['outcome_type'])
+    plot_outcomes = np.unique(plot_data['outcome_type'])
 
-    fig, axs = plt.subplots(len(plot_outcomes), len(block_rates), layout='constrained',
-                            figsize=(len(block_rates)*3,len(plot_outcomes)*4), sharey='row')
-    fig.suptitle('Bandit: {} vs Reward History, All Subjects'.format(col_title))
+    if plot_comb_genotypes:
+        fig, axs = plt.subplots(len(plot_outcomes), n_block_cols, layout='constrained',
+                                figsize=(n_block_cols*3,len(plot_outcomes)*4), sharey='row', squeeze=False)
+        fig.suptitle('Bandit: {} vs Reward History, All Subjects'.format(col_title))
 
-    for j, br in enumerate(block_rates):
-        br_sess_data = all_sess[all_sess['sessid'].isin(block_rate_sess_ids[br])]
+        for j, (block_title, trial_indices) in enumerate(block_plot_columns):
+            br_sess_data = plot_data.iloc[trial_indices]
 
-        all_summary = (br_sess_data
-                   .dropna(subset=[hist_col, plot_col])
-                   .groupby([hist_col, 'outcome_type'])[plot_col]
-                   .agg(['mean', 'sem'])
-                   .reset_index())
+            all_summary = (br_sess_data
+                       .dropna(subset=[hist_col, plot_col])
+                       .groupby([hist_col, 'outcome_type'])[plot_col]
+                       .agg(['mean', 'sem'])
+                       .reset_index())
 
-        stay_trials = br_sess_data[br_sess_data['stay']]
-        stay_summary = (stay_trials
-                   .dropna(subset=[hist_col, plot_col])
-                   .groupby([hist_col, 'outcome_type'])[plot_col]
-                   .agg(['mean', 'sem'])
-                   .reset_index())
+            stay_trials = br_sess_data[br_sess_data['stay']]
+            stay_summary = (stay_trials
+                       .dropna(subset=[hist_col, plot_col])
+                       .groupby([hist_col, 'outcome_type'])[plot_col]
+                       .agg(['mean', 'sem'])
+                       .reset_index())
 
-        switch_trials = br_sess_data[br_sess_data['switch']]
-        switch_summary = (switch_trials
-                   .dropna(subset=[hist_col, plot_col])
-                   .groupby([hist_col, 'outcome_type'])[plot_col]
-                   .agg(['mean', 'sem'])
-                   .reset_index())
+            switch_trials = br_sess_data[br_sess_data['switch']]
+            switch_summary = (switch_trials
+                       .dropna(subset=[hist_col, plot_col])
+                       .groupby([hist_col, 'outcome_type'])[plot_col]
+                       .agg(['mean', 'sem'])
+                       .reset_index())
 
-        for i, outcome in enumerate(plot_outcomes):
-            ax = axs[i,j]
-            all_outcome_summary = all_summary[all_summary['outcome_type'] == outcome]
-            plot_utils.plot_shaded_error(all_outcome_summary[hist_col], all_outcome_summary['mean'], y_err=all_outcome_summary['sem'], ax=ax, label='All Choices')
-            stay_outcome_summary = stay_summary[stay_summary['outcome_type'] == outcome]
-            plot_utils.plot_shaded_error(stay_outcome_summary[hist_col], stay_outcome_summary['mean'], y_err=stay_outcome_summary['sem'], ax=ax, label='Stays')
-            switch_outcome_summary = switch_summary[switch_summary['outcome_type'] == outcome]
-            plot_utils.plot_shaded_error(switch_outcome_summary[hist_col], switch_outcome_summary['mean'], y_err=switch_outcome_summary['sem'], ax=ax, label='Switches')
+            if plot_ind_subj_mean:
+                ind_summaries = []
+                for choice_trials in (br_sess_data, stay_trials, switch_trials):
+                    ind_summary = (choice_trials
+                                   .dropna(subset=[hist_col, plot_col])
+                                   .groupby(['outcome_type', 'subjid', hist_col], observed=True)[plot_col]
+                                   .mean()
+                                   .reset_index(name='mean'))
+                    ind_summaries.append(ind_summary)
 
-            ax.set_xlabel('# Rewards in Last {} Trials'.format(rew_rate_n_back))
-            ax.set_ylabel(col_ylabel)
-            ax.set_title('{}, {} Block'.format(outcome.title(), br))
-            ax.legend()
-            ax.set_xticks(rew_hist_vals)
+            for i, outcome in enumerate(plot_outcomes):
+                ax = axs[i,j]
+                all_outcome_summary = all_summary[all_summary['outcome_type'] == outcome]
+                all_line, _ = plot_utils.plot_shaded_error(all_outcome_summary[hist_col], all_outcome_summary['mean'], y_err=all_outcome_summary['sem'], ax=ax, label='All Choices')
+                stay_outcome_summary = stay_summary[stay_summary['outcome_type'] == outcome]
+                stay_line, _ = plot_utils.plot_shaded_error(stay_outcome_summary[hist_col], stay_outcome_summary['mean'], y_err=stay_outcome_summary['sem'], ax=ax, label='Stays')
+                switch_outcome_summary = switch_summary[switch_summary['outcome_type'] == outcome]
+                switch_line, _ = plot_utils.plot_shaded_error(switch_outcome_summary[hist_col], switch_outcome_summary['mean'], y_err=switch_outcome_summary['sem'], ax=ax, label='Switches')
 
-    plt.show()
+                if plot_ind_subj_mean:
+                    for ind_summary, mean_line in zip(ind_summaries, (all_line, stay_line, switch_line)):
+                        ind_outcome_summary = ind_summary[ind_summary['outcome_type'] == outcome]
+                        for _, subj_summary in ind_outcome_summary.groupby('subjid', observed=True):
+                            ax.plot(subj_summary[hist_col], subj_summary['mean'], color=mean_line.get_color(),
+                                    alpha=0.4, zorder=1.5)
+
+                ax.set_xlabel('# Rewards in Last {} Trials'.format(rew_rate_n_back))
+                ax.set_ylabel(col_ylabel)
+                ax.set_title('{}, {}'.format(outcome.title(), block_title))
+                ax.legend()
+                ax.set_xticks(rew_hist_vals)
+
+        plt.show()
 
     # all subjects by genotype
     if len(genotypes) > 1:
 
-        fig, axs = plt.subplots(len(plot_outcomes), len(block_rates), layout='constrained',
-                                figsize=(len(block_rates)*3,len(plot_outcomes)*4), sharey='row')
-        fig.suptitle('Bandit: {} vs Reward History, All Subjects'.format(col_title))
+        genotype_figures = [('', [(None, None, plot_outcomes)])]
+        if sep_stay_switch_outcome:
+            reward_outcomes = ['rewarded', 'unrewarded'] if split_by_outcome else plot_outcomes
+            genotype_figures.append((', Stay/Switch', [('stay', 'Stay', reward_outcomes),
+                                    ('switch', 'Switch', reward_outcomes)]))
 
-        for j, br in enumerate(block_rates):
-            br_sess_data = all_sess[all_sess['sessid'].isin(block_rate_sess_ids[br])]
+        for title_suffix, choice_groups in genotype_figures:
+            n_rows = sum(len(outcomes) for _, _, outcomes in choice_groups)
+            fig, axs = plt.subplots(n_rows, n_block_cols, layout='constrained',
+                                    figsize=(n_block_cols*3,n_rows*4), sharey='row', squeeze=False)
+            fig.suptitle('Bandit: {} vs Reward History, All Subjects{}'.format(col_title, title_suffix))
 
-            genotype_data = {}
+            for j, (block_title, trial_indices) in enumerate(block_plot_columns):
+                br_sess_data = plot_data.iloc[trial_indices]
+                row = 0
 
-            for group, group_subjs in genotype_subj_ids.items():
-                group_data = br_sess_data[br_sess_data['subjid'].isin(group_subjs)]
+                for choice, choice_label, outcomes in choice_groups:
+                    choice_data = br_sess_data if choice is None else br_sess_data[br_sess_data[choice]]
+                    choice_data = choice_data.dropna(subset=[hist_col, plot_col])
+                    genotype_data = {}
 
-                genotype_data[group] = (group_data
-                                    .dropna(subset=[hist_col, plot_col])
-                                    .groupby([hist_col, 'outcome_type'])[plot_col]
-                                    .agg(['mean', 'sem'])
-                                    .reset_index())
+                    for group, group_subjs in genotype_subj_ids.items():
+                        group_data = choice_data[choice_data['subjid'].isin(group_subjs)]
 
-            for i, outcome in enumerate(plot_outcomes):
-                ax = axs[i,j]
+                        genotype_data[group] = (group_data
+                                            .groupby([hist_col, 'outcome_type'])[plot_col]
+                                            .agg(['mean', 'sem'])
+                                            .reset_index())
 
-                for group in genotypes:
-                    group_outcome_summary = genotype_data[group][genotype_data[group]['outcome_type'] == outcome]
-                    plot_utils.plot_shaded_error(group_outcome_summary[hist_col], group_outcome_summary['mean'],
-                                                 y_err=group_outcome_summary['sem'], ax=ax, label=group)
+                    if plot_ind_subj_mean:
+                        ind_summary = (choice_data
+                                       .groupby(['outcome_type', 'subjid', hist_col], observed=True)[plot_col]
+                                       .mean()
+                                       .reset_index(name='mean'))
 
-                ax.set_xlabel('# Rewards in Last {} Trials'.format(rew_rate_n_back))
-                ax.set_ylabel(col_ylabel)
-                ax.tick_params(labelbottom=True, labelleft=True)
-                ax.set_title('{}, {} Block'.format(outcome.title(), br))
-                ax.legend()
-                ax.set_xticks(rew_hist_vals)
+                    for outcome in outcomes:
+                        ax = axs[row,j]
+                        row += 1
+
+                        if plot_ind_subj_mean:
+                            ind_outcome_summary = ind_summary[ind_summary['outcome_type'] == outcome]
+
+                        for group in genotypes:
+                            group_outcome_summary = genotype_data[group][genotype_data[group]['outcome_type'] == outcome]
+                            mean_line, _ = plot_utils.plot_shaded_error(
+                                group_outcome_summary[hist_col], group_outcome_summary['mean'],
+                                y_err=group_outcome_summary['sem'], ax=ax, label=group)
+
+                            if plot_ind_subj_mean:
+                                group_ind_summary = ind_outcome_summary[ind_outcome_summary['subjid'].isin(genotype_subj_ids[group])]
+                                for _, subj_summary in group_ind_summary.groupby('subjid', observed=True):
+                                    ax.plot(subj_summary[hist_col], subj_summary['mean'], color=mean_line.get_color(),
+                                            alpha=0.4, zorder=1.5, linestyle='--', lw=1)
+
+                        outcome_title = outcome.title() if choice_label is None else '{} {}'.format(outcome.title(), choice_label)
+                        ax.set_xlabel('# Rewards in Last {} Trials'.format(rew_rate_n_back))
+                        ax.set_ylabel(col_ylabel)
+                        ax.tick_params(labelbottom=True, labelleft=True)
+                        ax.set_title('{}, {}'.format(outcome_title, block_title))
+                        ax.legend()
+                        ax.set_xticks(rew_hist_vals)
 
         plt.show()
 
     # individual subjects
     if plot_ind_subjects:
         for outcome in plot_outcomes:
-            fig, axs = plt.subplots(len(subj_ids), len(block_rates), layout='constrained', figsize=(len(block_rates)*4,len(subj_ids)*4))
-            fig.suptitle('Bandit: {} vs Reward History, Individual Subjects, {} Trials'.format(col_title, outcome.title()))
+            outcome_title = '{} Trials'.format(outcome.title()) if split_by_outcome else outcome.title()
+            fig, axs = plt.subplots(len(subj_ids), n_block_cols, layout='constrained',
+                                    figsize=(n_block_cols*4,len(subj_ids)*4), squeeze=False)
+            fig.suptitle('Bandit: {} vs Reward History, Individual Subjects, {}'.format(col_title, outcome_title))
 
-            for j, br in enumerate(block_rates):
-                br_sess_data = all_sess[all_sess['sessid'].isin(block_rate_sess_ids[br])]
+            for j, (block_title, trial_indices) in enumerate(block_plot_columns):
+                br_sess_data = plot_data.iloc[trial_indices]
 
                 all_summary = (br_sess_data
                            .dropna(subset=[hist_col, plot_col])
@@ -242,7 +345,7 @@ for (plot_col, col_title, col_ylabel) in plot_cols:
 
                     ax.set_xlabel('# Rewards in Last {} Trials'.format(rew_rate_n_back))
                     ax.set_ylabel(col_ylabel)
-                    ax.set_title('{}, {} Block'.format(subj_labels[subj], br))
+                    ax.set_title('{}, {}'.format(subj_labels[subj], block_title))
                     ax.legend()
                     ax.set_xticks(rew_hist_vals)
 
@@ -253,7 +356,27 @@ for (plot_col, col_title, col_ylabel) in plot_cols:
 ind_subj = False
 meta_subj = True
 
-# %% TRIAL COUNTS
+# %% Plot example sessions
+
+subj_ids = [438, 436] # , 251, 245
+plot_by_trial = True
+
+# find a session with the most trials for each block rate
+example_sess_counts = (all_sess[all_sess['subjid'].isin(subj_ids)]
+                       .groupby(['subjid', 'block_prob', 'sessid'], observed=True)
+                       .size()
+                       .reset_index(name='n_trials'))
+max_trial_idx = example_sess_counts.groupby(['subjid', 'block_prob'], observed=True)['n_trials'].idxmax()
+example_sess_ids = example_sess_counts.loc[max_trial_idx].reset_index(drop=True)
+
+for example_sess in example_sess_ids.itertuples(index=False):
+    trial_data = all_sess[(all_sess['subjid'] == example_sess.subjid) & (all_sess['sessid'] == example_sess.sessid)]
+    subj_label = subj_labels.get(example_sess.subjid, str(example_sess.subjid))
+    title_prefix = 'Subject {}, {} Block, '.format(subj_label, example_sess.block_prob)
+    bbh.plot_session_choices(trial_data, title_prefix=title_prefix, plot_by_trial=plot_by_trial)
+
+
+# %% Trial Counts
 
 # aggregate count tables into dictionary
 count_columns = ['side_prob', 'block_prob', 'high_side']
@@ -273,6 +396,14 @@ fig, axs = plt.subplots(len(count_dict.keys()), 1, layout='constrained',
 for i, (col_name, title) in enumerate(zip(count_columns, column_titles)):
     bah.plot_counts(count_dict_pct[col_name], axs[i], title, '% Trials', 'v')
 
+# %% Plot session trial counts
+
+plot_block_history = False
+group_by_genotype = True
+trial_count_session_groups = bbh.get_block_history_session_groups(all_sess) if plot_block_history else None
+bbh.plot_session_trial_counts(all_sess, genotype_subj_ids, session_groups=trial_count_session_groups,
+                              group_by_genotype=group_by_genotype)
+
 # %% Plot trial history counts
 
 bbh.analyze_trial_hist_counts(all_sess_resp, 3)
@@ -284,9 +415,13 @@ bbh.count_block_lengths(all_sess_resp,  ind_subj=ind_subj, meta_subj=meta_subj, 
 # %% Analyze response metrics
 
 plot_simple_summary = True
+plot_block_history = False
 plot_avg_block = False
 
-figs = bbh.analyze_choice_behavior(all_sess, n_back_hist=3, plot_simple_summary=plot_simple_summary, meta_subj=meta_subj, ind_subj=ind_subj, subj_groups=genotype_subj_ids)
+session_groups = bbh.get_block_history_session_groups(all_sess) if plot_block_history else None
+
+figs = bbh.analyze_choice_behavior(all_sess, n_back_hist=3, plot_simple_summary=plot_simple_summary, meta_subj=meta_subj, ind_subj=ind_subj,
+                                  subj_groups=genotype_subj_ids, session_groups=session_groups)
 figs = bbh.analyze_trial_choice_behavior(all_sess, plot_simple_summary=plot_simple_summary, meta_subj=meta_subj, ind_subj=ind_subj, plot_avg_block=plot_avg_block, subj_groups=genotype_subj_ids)
 
 # fpah.save_fig(figs['all'][1], r'C:\Users\tanne\OneDrive\Desktop\choose_high', format='pdf')

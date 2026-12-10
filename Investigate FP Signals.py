@@ -42,7 +42,7 @@ bands = [[0,0.5], [0.5,5], [5]]
 
 piecewise_window = [500, 200, 50]
 piecewise_stride = [100, 50, 25]
-piecewise_smooth = True
+piecewise_smooth = False
 
 #sess_ids = {180: [101447]}
 #sess_ids = {191: [101617]}
@@ -59,7 +59,7 @@ piecewise_smooth = True
 
 # sess_ids = {subj: [sess for sess in sess_ids[subj] if sess in fpah.__sess_dropouts] for subj in subj_ids}
 
-sess_ids = {235: [129820], 421: [129809, 130075], 419: [129852]}
+sess_ids = {235: [130100]}
 # sess_ids = {237: [124598, 124771, 124940, 124950, 124973, 125128, 125155, 125179],
 #  238: [124607, 125109, 125146],
 #  274: [118992, 119187],
@@ -81,7 +81,7 @@ for subj_id in sess_ids.keys():
     for sess_id in sess_ids[subj_id]:
         fp_data, implant_info = fpah.load_fp_data(wm_loc_db, {subj_id: [sess_id]}, traditional_fit=True, baseline_iso_fit=True, band_iso_fit=False,
                                                   baseline_band_iso_fit=True, irls_fit=False, baseline_irls_fit=False, tilt_t=False, reload=reload,
-                                                  save_processed_signals=False, fit_piecewise=False, fit_baseline_piecewise=True,
+                                                  save_processed_signals=False, fit_piecewise=False, fit_baseline_piecewise=False,
                                                   piecewise_window=piecewise_window, piecewise_stride=piecewise_stride, piecewise_smooth=piecewise_smooth) #allow_neg_coeffs=allow_neg_coeffs, iso_bands=bands, baseline_lpf=baseline_lpf,
         t = fp_data[subj_id][sess_id]['time']
 

@@ -16,7 +16,9 @@ from hankslab_db import db_access
 import beh_analysis_helpers as bah
 import numpy as np
 import matplotlib.pyplot as plt
+import matplotlib.ticker as ticker
 from matplotlib.gridspec import GridSpec
+from matplotlib.lines import Line2D
 import seaborn as sb
 import copy
 import sklearn.linear_model as lm
@@ -94,7 +96,204 @@ def _get_rew_hist_label(rew_hist, n_back):
 
     return ''.join(label)
 
+# %% Session Groups
+
+def get_block_history_session_groups(sess_data):
+    block_history_cols = ['block_prob', 'block_prob_prev_sess', 'num_prev_block_prob_sess']
+    session_groups = []
+    for block_history in sess_data.groupby(block_history_cols, observed=True).indices:
+        br, prev_br, n_prev = block_history
+        session_label = 'session' if n_prev == 1 else 'sessions'
+
+        unique_block_title = '{} Block\nAfter {} {} at {}'.format(br, n_prev, session_label, prev_br)
+        if br == prev_br:
+            group_block_title = 'After {} same {}'.format(n_prev, session_label)
+        else:
+            group_block_title = 'After {} diff {}'.format(n_prev, session_label)
+
+        session_groups.append({'unique_title': unique_block_title, 'group_title': group_block_title,
+                               'group_sel': dict(zip(block_history_cols, block_history))})
+    return session_groups
+
+
+def filter_session_groups(sess_data, session_groups=None):
+    ''' Return group metadata and full trial tables keyed by unique_title.
+
+        Pass session groups as dictionaries with unique_title and group_sel keys.
+        Each result keeps the original fields and puts its trial table under data.
+        A session is included if at least one trial matches all criteria for the group.
+        Lists of values match any listed value, and None matches missing values.
+    '''
+    if session_groups is None:
+        block_rates = sorted(sess_data['block_prob'].dropna().unique())
+        session_groups = [{'unique_title': rate, 'group_sel': {'block_prob': rate}} for rate in block_rates]
+
+    session_index = pd.MultiIndex.from_frame(sess_data[['subjid', 'sessid']])
+    grouped_data = {}
+
+    for session_group in session_groups:
+        label = session_group['unique_title']
+        if label in grouped_data:
+            raise ValueError('Duplicate session group name {!r}'.format(label))
+        trial_sel = np.ones(len(sess_data), dtype=bool)
+        for col, values in session_group['group_sel'].items():
+            if col not in sess_data:
+                raise KeyError('Session group {!r} uses unknown column {!r}'.format(label, col))
+            trial_sel &= _match_session_group_values(sess_data[col], values).to_numpy()
+
+        matching_sessions = session_index[trial_sel]
+        grouped_data[label] = dict(session_group, data=sess_data.loc[session_index.isin(matching_sessions)])
+
+    return grouped_data
+
+
+def _match_session_group_values(col_data, values):
+    if not pd.api.types.is_list_like(values):
+        values = [values]
+    values = pd.Series(list(values), dtype=object)
+    col_sel = col_data.isin(values.dropna())
+    if values.isna().any():
+        col_sel |= col_data.isna()
+    return col_sel
+
+
+def _session_group_shapes(titles):
+    comp_shapes = ['o', 's', 'D', '^', 'v', '<', '>', 'p', 'h', 'P', 'X', '*']
+    return {title: comp_shapes[i] if i < len(comp_shapes) else '${}$'.format(i+1)
+            for i, title in enumerate(dict.fromkeys(titles))}
+
+
+def _session_group_x_positions(group_data, x_col, valid_col, x_pos):
+    group_x_pos = {}
+    tick_groups = {tick: [] for tick in x_pos}
+    for label, data in group_data.items():
+        for tick in data.loc[data[valid_col].notna(), x_col].dropna().unique():
+            if tick in tick_groups:
+                tick_groups[tick].append(label)
+    for tick, labels in tick_groups.items():
+        for i, label in enumerate(labels):
+            offset = 0.6 * (i - (len(labels)-1)/2) / len(labels)
+            group_x_pos.setdefault(label, {})[tick] = x_pos[tick] + offset
+    return group_x_pos
+
+
+
 # %% Trial Counts
+
+def plot_session_trial_counts(sess_data, subj_groups=None, session_groups=None, group_by_genotype=True):
+    split_subjects = subj_groups is not None
+    if split_subjects:
+        sess_data = sess_data[sess_data['subjid'].isin(utils.flatten(subj_groups))]
+    else:
+        subj_groups = {'All Subjects': None}
+    grouped_sessions = filter_session_groups(sess_data, session_groups)
+    if not grouped_sessions:
+        return
+
+    session_keys = ['subjid', 'sessid']
+    session_trial_counts = {label: group['data'].groupby(session_keys, observed=True).size().reset_index(name='n_trials')
+                            for label, group in grouped_sessions.items()}
+    all_counts = pd.concat(session_trial_counts.values()).drop_duplicates(session_keys)['n_trials']
+    if all_counts.empty:
+        return
+
+    bins = np.histogram_bin_edges(all_counts, bins='auto')
+    session_titles = {label: '{} Block'.format(label) if session_groups is None else label
+                      for label in session_trial_counts}
+    if group_by_genotype:
+        panel_labels, series_labels = session_trial_counts, subj_groups
+        n_cols = min(3, len(panel_labels))
+    else:
+        panel_labels, series_labels = subj_groups, session_trial_counts
+        n_cols = len(panel_labels)
+    n_rows = int(np.ceil(len(panel_labels) / n_cols))
+    fig_height = 3*n_rows
+    if not group_by_genotype:
+        legend_lines = sum(str(title).count('\n') + 1 for title in session_titles.values())
+        fig_height = max(fig_height, 1+0.25*legend_lines)
+    series_colors = ['C{}'.format(i) for i in range(len(series_labels))]
+    if not group_by_genotype and len(series_labels) > len(plt.rcParams['axes.prop_cycle']):
+        series_colors = sb.color_palette('husl', len(series_labels))
+    figsize = (4*n_cols, fig_height)
+    fig, axs = plt.subplots(n_rows, n_cols, layout='constrained', figsize=figsize,
+                            sharex=True, sharey=True, squeeze=False)
+    fig.suptitle('Session Trial Counts by Genotype' if split_subjects else 'Session Trial Counts')
+
+    series_titles = list(series_labels) if group_by_genotype else list(session_titles.values())
+    legend_handles = {}
+    for ax, panel in zip(axs.flat, panel_labels):
+        for series, series_title, color in zip(series_labels, series_titles, series_colors):
+            label, group = (panel, series) if group_by_genotype else (series, panel)
+            counts = session_trial_counts[label]
+            trial_counts = counts['n_trials']
+            if split_subjects:
+                trial_counts = trial_counts[counts['subjid'].isin(subj_groups[group])]
+            if len(trial_counts) == 0:
+                continue
+            _, _, patches = ax.hist(trial_counts, bins=bins, weights=np.full(len(trial_counts), 1/len(trial_counts)),
+                                    histtype='step', color=color, label=series_title)
+            legend_handles.setdefault(series, patches[0])
+        panel_title = session_titles[panel] if group_by_genotype else panel
+        ax.set_title(panel_title)
+        ax.set_xlabel('Trials per Session')
+        ax.set_ylabel('Proportion of Sessions')
+        ax.tick_params(labelbottom=True)
+
+    for ax in list(axs.flat)[len(panel_labels):]:
+        ax.set_axis_off()
+    if split_subjects or not group_by_genotype:
+        axs[0,-1].legend(handles=[legend_handles[series] for series in series_labels if series in legend_handles],
+                         loc='center left', bbox_to_anchor=(1, 0.5))
+
+    counts_by_block = {}
+    group_titles = {}
+    for label, session_group in grouped_sessions.items():
+        block_sessions = session_group['data'][session_keys + ['block_prob']].dropna(subset=['block_prob']).drop_duplicates()
+        criteria = session_group['group_sel']
+        if 'block_prob' in criteria:
+            block_sessions = block_sessions[_match_session_group_values(block_sessions['block_prob'], criteria['block_prob'])]
+        # Use the block rate to place the full-session count on the x-axis.
+        counts_by_block[label] = block_sessions.merge(session_trial_counts[label], on=session_keys)
+        group_titles[label] = session_group.get('group_title') or label
+
+    block_rates = sorted({rate for counts in counts_by_block.values() for rate in counts['block_prob'].unique()})
+    if not block_rates:
+        return
+    x_pos = {rate: i for i, rate in enumerate(block_rates)}
+    group_x_pos = _session_group_x_positions(counts_by_block, 'block_prob', 'n_trials', x_pos)
+    group_shapes = _session_group_shapes(group_titles.values()) if session_groups is not None else {}
+
+    mean_handles = []
+    if split_subjects:
+        mean_handles.append(Line2D([], [], linestyle='none', label='Genotype'))
+        mean_handles.extend(Line2D([], [], color='C{}'.format(i), marker='o', linestyle='none', alpha=0.6, label=group)
+                            for i, group in enumerate(subj_groups))
+    if group_shapes:
+        mean_handles.append(Line2D([], [], linestyle='none', label='Session Group'))
+        mean_handles.extend(Line2D([], [], color='0.25', marker=marker, linestyle='none', label=title)
+                            for title, marker in group_shapes.items())
+
+    mean_fig, mean_ax = plt.subplots(layout='constrained', figsize=(max(6, 1.1*len(block_rates)), max(3, 0.8+0.28*len(mean_handles))))
+    mean_fig.suptitle('Mean Session Trial Counts by Genotype' if split_subjects else 'Mean Session Trial Counts')
+    for i, group_subjs in enumerate(subj_groups.values()):
+        for label, counts in counts_by_block.items():
+            if split_subjects:
+                counts = counts[counts['subjid'].isin(group_subjs)]
+            marker = group_shapes.get(group_titles[label], 'o')
+            for rate, trial_counts in counts.groupby('block_prob', observed=True)['n_trials']:
+                sem = trial_counts.sem() if len(trial_counts) > 1 else None
+                mean_ax.errorbar(group_x_pos[label][rate], trial_counts.mean(), yerr=sem,
+                                 marker=marker, linestyle='none', capsize=4, color='C{}'.format(i), alpha=0.6)
+    mean_ax.set_xticks(np.arange(len(block_rates)), block_rates)
+    mean_ax.set_xlim(-0.5, len(block_rates)-0.5)
+    mean_ax.set_xlabel('Block Reward Probability (High/Low %)')
+    mean_ax.set_ylabel('Mean Trials per Session (± SEM)')
+    if mean_handles:
+        legend = mean_ax.legend(handles=mean_handles, loc='center left', bbox_to_anchor=(1, 0.5))
+        for entry in legend.get_texts():
+            if entry.get_text() in ['Genotype', 'Session Group']:
+                entry.set_fontweight('bold')
+
 
 def analyze_trial_hist_counts(sess_data, n_back=3, plot_suffix=''):
 
@@ -314,11 +513,10 @@ def count_block_lengths(sess_data, meta_subj=True, ind_subj=True, block_bin_widt
 
 # %% Choice Probability Methods
 
-def analyze_choice_behavior(sess_data, n_back_hist=3, plot_simple_summary=False, meta_subj=True, ind_subj=True,
-                            plot_suffix='', subj_groups=None):
 
-    comp_lines = ['-', '--', '..']
-    comp_shapes = ['o', 's', 'D']
+def analyze_choice_behavior(sess_data, n_back_hist=3, plot_simple_summary=False, meta_subj=True, ind_subj=True,
+                            plot_suffix='', subj_groups=None, session_groups=None):
+
     subj_ids = []
     if ind_subj:
         subj_ids.extend(np.unique(sess_data['subjid']).tolist())
@@ -341,9 +539,98 @@ def analyze_choice_behavior(sess_data, n_back_hist=3, plot_simple_summary=False,
     # remove no choices
     choice_block_probs = [cbp for cbp in choice_block_probs if not 'nan' in cbp]
 
+    trial_hist_col = 'trial_hist_label ({})'.format(n_back_hist)
+    trial_hist_2back_col = 'trial_hist_label (2)'
     trial_hist_labels = get_unique_hist_labels(sess_data, 'trial_hist_label', n_back_hist)
-    rew_hist_labels_nback = get_unique_hist_labels(sess_data, 'rew_hist_label', n_back_hist)
-    rew_hist_labels_2back = get_unique_hist_labels(sess_data, 'rew_hist_label', 2)
+    reward_histories = [(n_back, 'rew_hist_label ({})'.format(n_back), get_unique_hist_labels(sess_data, 'rew_hist_label', n_back))
+                        for n_back in (2, n_back_hist)]
+
+    group_source = sess_data.reset_index(drop=True)
+    if n_back_hist >= 2:
+        group_source[trial_hist_2back_col] = group_source[trial_hist_col].str[:2]
+    else:
+        make_trial_hist_labels(group_source, 2)
+    trial_hist_labels_2back = get_unique_hist_labels(group_source, 'trial_hist_label', 2)
+    response_trials = group_source[group_source['choice'] != 'none']
+    response_groups = None
+    response_group_titles = {}
+    group_shapes = {}
+    response_x_cols = ['block_prob', 'side_prob']
+    response_x_titles = ['Block Reward Probability (High/Low %)', 'Block Reward Probability (Left/Right %)']
+    if session_groups is not None:
+        grouped_sessions = filter_session_groups(group_source, session_groups)
+        plot_block_groups = any('block_prob' in group['group_sel'] and group.get('group_title')
+                                for group in grouped_sessions.values())
+        response_groups = {}
+        for label, session_group in grouped_sessions.items():
+            group_data = session_group['data']
+
+            # only get the relevant block rate if there are multiple in a session
+            criteria = session_group['group_sel']
+            if 'block_prob' in criteria:
+                group_data = group_data[_match_session_group_values(group_data['block_prob'], criteria['block_prob'])]
+
+            response_groups[label] = group_data[group_data['choice'] != 'none']
+            response_group_titles[label] = session_group.get('group_title') or label
+
+        if plot_block_groups:
+            group_shapes = _session_group_shapes(response_group_titles.values())
+            response_x_labels = [sorted({rate for data in response_groups.values() for rate in data[col].dropna().unique()})
+                                 for col in response_x_cols]
+        else:
+            response_x_cols = ['session_group'] * 2
+            response_x_titles = ['Session Group'] * 2
+            response_x_labels = [list(response_groups)] * 2
+    else:
+        response_x_labels = [sorted(response_trials[col].dropna().unique()) for col in response_x_cols]
+
+    response_cols = ['chose_high', 'chose_left']
+    response_x_pos = [{label: i for i, label in enumerate(labels)} for labels in response_x_labels]
+    response_group_x_pos = [{} for _ in response_x_cols]
+    if group_shapes:
+        response_group_x_pos = [_session_group_x_positions(response_groups, x_col, rate_col, x_pos)
+                                for x_col, rate_col, x_pos in zip(response_x_cols, response_cols, response_x_pos)]
+
+    # Pair choices within the full session before selecting the starting trial's block rate.
+    responses_by_session = response_trials.groupby(['subjid', 'sessid'])
+    next_choice = responses_by_session['choice'].shift(-1)
+    switch_trials = response_trials.loc[next_choice.notna(), ['subjid', 'rewarded', 'block_prob', 'choice_block_prob', 'chose_high']].copy()
+    switch_trials['switched'] = response_trials['choice'].ne(next_choice).loc[switch_trials.index]
+    trial_hist_cols = list(dict.fromkeys([trial_hist_col, trial_hist_2back_col]))
+    switch_trials[trial_hist_cols] = responses_by_session[trial_hist_cols].shift(-1).loc[switch_trials.index]
+    next_choice_hist = responses_by_session['choice_hist'].shift(-1).loc[switch_trials.index]
+    for n_back, hist_col, labels in reward_histories:
+        next_reward_hist = responses_by_session[hist_col].shift(-1).loc[switch_trials.index]
+        same_side = next_choice_hist.apply(lambda choices: np.all(choices[:n_back] == choices[0]))
+        switch_trials[hist_col] = next_reward_hist.where(same_side & next_reward_hist.isin(labels))
+    if response_groups is None:
+        switch_groups = {rate: switch_trials[switch_trials['block_prob'] == rate] for rate in block_rates}
+        switch_group_titles = {rate: rate for rate in block_rates}
+    else:
+        switch_groups = {label: switch_trials[switch_trials.index.isin(data.index)] for label, data in response_groups.items()}
+        switch_group_titles = response_group_titles
+
+    switch_group_shapes = _session_group_shapes(switch_group_titles.values())
+    switch_x_cols = ['choice_block_prob', 'block_prob']
+    switch_x_labels = [sorted({rate for data in switch_groups.values() for rate in data[col].dropna().unique() if rate in rates})
+                       for col, rates in zip(switch_x_cols, [set(choice_block_probs), set(block_rates)])]
+    switch_x_pos = [{label: i for i, label in enumerate(labels)} for labels in switch_x_labels]
+    switch_group_x_pos = [_session_group_x_positions(switch_groups, col, 'rewarded', x_pos)
+                          for col, x_pos in zip(switch_x_cols, switch_x_pos)]
+    history_shapes = _session_group_shapes(switch_groups)
+    reward_history_rows = [('{} Trials Back'.format(n_back), 'Reward History (t-1 to t-{})'.format(n_back), hist_col, labels)
+                           for n_back, hist_col, labels in reward_histories]
+    choice_history_rows = [('Previously Rewarded (A)' if prefix == 'A' else 'Previously Unrewarded (a)',
+                            'Choice/Outcome History (t-1 to t-{})'.format(n_back_hist), trial_hist_col,
+                            [label for label in trial_hist_labels if label.startswith(prefix)])
+                           for prefix in ('A', 'a')]
+    choice_history_rows.insert(0, ('2 Trials Back', 'Choice/Outcome History (t-1 to t-2)',
+                                   trial_hist_2back_col, trial_hist_labels_2back))
+    history_figures = [('Switch Probabilities by Same-Side Reward History', reward_history_rows),
+                       ('Switch Probabilities by Trial History', choice_history_rows)]
+    history_x_positions = [[_session_group_x_positions(switch_groups, hist_col, 'switched',
+                                                        {label: i for i, label in enumerate(labels)})
+                            for _, _, hist_col, labels in rows] for _, rows in history_figures]
 
     for subj in subj_ids:
         # For the meta-subject, optionally split into groups
@@ -359,77 +646,51 @@ def analyze_choice_behavior(sess_data, n_back_hist=3, plot_simple_summary=False,
             plot_datasets = {subj: subj_sess}
             n_groups = 1
 
-        # Calculate simple response rates
-        results = {}
-
-        for group, subj_sess in plot_datasets.items():
-            subj_sess_resp = subj_sess[subj_sess['choice'] != 'none']
-
-            results[group] = {
-                'choose_left_side_probs': bah.get_rate_dict(subj_sess_resp, 'chose_left', ['side_prob', 'high_side']),
-                'choose_right_side_probs': bah.get_rate_dict(subj_sess_resp, 'chose_right', ['high_side']),
-                'choose_high_trial_probs': bah.get_rate_dict(subj_sess_resp, 'chose_high', ['block_prob'])}
-
-        fig = plt.figure(layout='constrained', figsize=(6, 6))
+        fig, axs = plt.subplots(2, 1, layout='constrained', figsize=(max(6, 1.1*len(response_x_labels[0])), 6))
         fig.suptitle('Response Probabilities ({}){}'.format(subj, plot_suffix))
-        gs = GridSpec(2, 2, figure=fig, width_ratios=[2,1])
 
-        # choose high for each trial probability
-        ax = fig.add_subplot(gs[0, 0])
+        genotype_handles = []
+        for i, (group, subj_sess) in enumerate(plot_datasets.items()):
+            color = 'C{}'.format(i)
+            genotype_handles.append(Line2D([], [], color=color, marker='o', linestyle='none', alpha=0.6, label=group))
+            if response_groups is None:
+                group_responses = {None: subj_sess[subj_sess['choice'] != 'none']}
+            else:
+                group_subjs = subj_sess['subjid'].unique()
+                group_responses = {label: data[data['subjid'].isin(group_subjs)] for label, data in response_groups.items()}
 
-        for group, result in results.items():
-            data = result['choose_high_trial_probs']['block_prob']
+            for label, data in group_responses.items():
+                if response_x_cols[0] == 'session_group':
+                    data = data.assign(session_group=label)
+                marker = group_shapes.get(response_group_titles.get(label), 'o')
+                for ax, rate_col, x_col, x_pos, group_x_pos in zip(axs, response_cols, response_x_cols, response_x_pos, response_group_x_pos):
+                    rate_trials = data.dropna(subset=[rate_col, x_col])
+                    if rate_trials.empty:
+                        continue
+                    rates = bah.calc_rate_info(rate_trials, rate_col, x_col)
+                    x_vals = rates[x_col].map(group_x_pos.get(label, x_pos))
+                    ax.errorbar(x_vals, rates['rate'], yerr=bah.convert_rate_err_to_mat(rates),
+                                marker=marker, linestyle='none', capsize=4, color=color, alpha=0.6)
 
-            x_labels = data['block_prob']
-            x_vals = np.arange(len(x_labels))
+        for ax, labels, xlabel in zip(axs, response_x_labels, response_x_titles):
+            ax.set_xticks(np.arange(len(labels)), labels)
+            ax.set_xlabel(xlabel)
+            if labels:
+                ax.set_xlim(-0.5, len(labels)-0.5)
 
-            ax.errorbar(x_vals, data['rate'], yerr=bah.convert_rate_err_to_mat(data), fmt='o', capsize=4, label=group)
+        axs[0].set_ylabel('p(Choose High)')
+        axs[0].set_ylim(0.35, 1.05)
+        axs[0].set_title('Choose High Side')
+        axs[1].set_ylabel('p(Choose Left)')
+        axs[1].set_ylim(-0.05, 1.05)
+        axs[1].set_title('Choose Left')
 
-        ax.set_ylabel('p(Choose High)')
-        ax.set_xlabel('Block Reward Probability (High/Low %)')
-        ax.set_xticks(x_vals, x_labels)
-        ax.set_xlim(-0.5, len(x_vals)-0.5)
-        ax.set_ylim(0.35, 1.05)
-        ax.set_title('Choose High Side')
-
-        # choose side when side is high/low
-        ax = fig.add_subplot(gs[0, 1])
-
-        for group, result in results.items():
-            data = result['choose_high_trial_probs']['block_prob']
-            left_data = result['choose_left_side_probs']['high_side']
-            right_data = result['choose_right_side_probs']['high_side']
-
-            x_labels = left_data['high_side']
-            x_vals = [1,2]
-
-            ax.errorbar(x_vals, left_data['rate'], yerr=bah.convert_rate_err_to_mat(left_data), fmt='o', capsize=4, label='Left Choice, {}'.format(group))
-            ax.errorbar(x_vals, right_data['rate'], yerr=bah.convert_rate_err_to_mat(right_data), fmt='o', capsize=4, label='Right Choice, {}'.format(group))
-
-        ax.set_ylabel('p(Choose Side)')
-        ax.set_xlabel('High Probability Side')
-        ax.set_xticks(x_vals, x_labels)
-        ax.set_xlim(0.5, 2.5)
-        ax.set_ylim(-0.05, 1.05)
-        ax.legend(loc='best')
-        ax.set_title('Choose Side')
-
-        # choose left by left probability
-        ax = fig.add_subplot(gs[1, :])
-
-        for group, result in results.items():
-            data = result['choose_left_side_probs']['side_prob']
-            x_labels = data['side_prob']
-            x_vals = np.arange(len(x_labels))
-
-            ax.errorbar(x_vals, data['rate'], yerr=bah.convert_rate_err_to_mat(data), fmt='o', capsize=4, label=group)
-
-        ax.set_ylabel('p(Choose Left)')
-        ax.set_xlabel('Block Reward Probability (Left/Right %)')
-        ax.set_xticks(x_vals, x_labels)
-        ax.set_xlim(-0.5, len(x_vals)-0.5)
-        ax.set_ylim(-0.05, 1.05)
-        ax.set_title('Choose Left')
+        if genotype_handles:
+            axs[0].legend(handles=genotype_handles, loc='center left', bbox_to_anchor=(1, 0.5))
+        if group_shapes:
+            group_handles = [Line2D([], [], color='0.25', marker=marker, linestyle='none', label=title)
+                             for title, marker in group_shapes.items()]
+            axs[1].legend(handles=group_handles, title='Session Group', loc='center left', bbox_to_anchor=(1, 0.5))
 
         figs[subj].append(fig)
 
@@ -440,18 +701,8 @@ def analyze_choice_behavior(sess_data, n_back_hist=3, plot_simple_summary=False,
             subj_sess_ids = np.unique(subj_sess['sessid'])
             subj_sess_resp = subj_sess[subj_sess['choice'] != 'none']
 
-            n_stay_reward_choice = {p: {'k': 0, 'n': 0} for p in choice_block_probs}
-            n_stay_noreward_choice = copy.deepcopy(n_stay_reward_choice)
             n_stay_reward_block = {br: {'k': 0, 'n': 0} for br in block_rates}
             n_stay_noreward_block = copy.deepcopy(n_stay_reward_block)
-            n_switch_trial_hist_labels = {l: {'k': 0, 'n': 0} for l in trial_hist_labels}
-
-            n_switch_rew_hist_labels_nback = {br: {l: {'k': 0, 'n': 0} for l in rew_hist_labels_nback} for br in np.append(block_rates, 'all')}
-            n_switch_rew_hist_labels_2back = {br: {l: {'k': 0, 'n': 0} for l in rew_hist_labels_2back} for br in np.append(block_rates, 'all')}
-
-            # empirical transition matrices by block reward rates
-            # structure: choice x next choice, (high prob, low prob)
-            trans_mats = {br: {'k': np.zeros((2,2)), 'n': np.zeros((2,2))} for br in block_rates}
 
             for sess_id in subj_sess_ids:
                 ind_sess = subj_sess_resp[subj_sess_resp['sessid'] == sess_id]
@@ -461,17 +712,8 @@ def analyze_choice_behavior(sess_data, n_back_hist=3, plot_simple_summary=False,
 
                 choices = ind_sess['choice'].to_numpy()
                 rewarded = ind_sess['rewarded'].to_numpy()[:-1] # ignore last trial since no trial after
-                choice_block_prob = ind_sess['choice_block_prob'].to_numpy()[:-1]
                 stays = choices[:-1] == choices[1:]
                 block_rate = ind_sess['block_prob'].to_numpy()[:-1]
-                high_choice = ind_sess['chose_high'].to_numpy()[:-1]
-
-                for p in choice_block_probs:
-                    choice_sel = choice_block_prob == p
-                    n_stay_reward_choice[p]['k'] += sum(rewarded & stays & choice_sel)
-                    n_stay_reward_choice[p]['n'] += sum(rewarded & choice_sel)
-                    n_stay_noreward_choice[p]['k'] += sum(~rewarded & stays & choice_sel)
-                    n_stay_noreward_choice[p]['n'] += sum(~rewarded & choice_sel)
 
                 for br in block_rates:
                     rate_sel = block_rate == br
@@ -480,177 +722,124 @@ def analyze_choice_behavior(sess_data, n_back_hist=3, plot_simple_summary=False,
                     n_stay_noreward_block[br]['k'] += sum(~rewarded & stays & rate_sel)
                     n_stay_noreward_block[br]['n'] += sum(~rewarded & rate_sel)
 
-                    trans_mats[br]['k'][0,0] += sum(high_choice & stays & rate_sel)
-                    trans_mats[br]['n'][0,0] += sum(high_choice & rate_sel)
-                    trans_mats[br]['k'][0,1] += sum(high_choice & ~stays & rate_sel)
-                    trans_mats[br]['n'][0,1] += sum(high_choice & rate_sel)
-                    trans_mats[br]['k'][1,0] += sum(~high_choice & ~stays & rate_sel)
-                    trans_mats[br]['n'][1,0] += sum(~high_choice & rate_sel)
-                    trans_mats[br]['k'][1,1] += sum(~high_choice & stays & rate_sel)
-                    trans_mats[br]['n'][1,1] += sum(~high_choice & rate_sel)
-
-                # trial and reward history labels
-                # start from trial 2 so that we match the trial where a switch occured with the history for that trial
-                sess_trial_hist_labels = ind_sess['trial_hist_label ({})'.format(n_back_hist)].to_numpy()[1:]
-                for label in trial_hist_labels:
-                    label_sel = sess_trial_hist_labels == label
-                    n_switch_trial_hist_labels[label]['k'] += sum(~stays & label_sel)
-                    n_switch_trial_hist_labels[label]['n'] += sum(label_sel)
-
-                sess_rew_hist_labels_nback = ind_sess['rew_hist_label ({})'.format(n_back_hist)].to_numpy()[1:]
-                sess_rew_hist_labels_2back = ind_sess['rew_hist_label (2)'].to_numpy()[1:]
-                all_choice_hist_same_nback = ind_sess['choice_hist'].apply(lambda x: np.all(x[:n_back_hist] == x[0])).to_numpy()[1:]
-                all_choice_hist_same_2back = ind_sess['choice_hist'].apply(lambda x: np.all(x[:2] == x[0])).to_numpy()[1:]
-
-                for br in np.append(block_rates, 'all'):
-                    if br == 'all':
-                        rate_sel = np.full_like(block_rate, True)
-                    else:
-                        rate_sel = block_rate == br
-
-                    for label in rew_hist_labels_nback:
-                        label_sel = sess_rew_hist_labels_nback == label
-                        n_switch_rew_hist_labels_nback[br][label]['k'] += sum(~stays & label_sel & all_choice_hist_same_nback & rate_sel)
-                        n_switch_rew_hist_labels_nback[br][label]['n'] += sum(label_sel & all_choice_hist_same_nback & rate_sel)
-
-                    for label in rew_hist_labels_2back:
-                        label_sel = sess_rew_hist_labels_2back == label
-                        n_switch_rew_hist_labels_2back[br][label]['k'] += sum(~stays & label_sel & all_choice_hist_same_2back & rate_sel)
-                        n_switch_rew_hist_labels_2back[br][label]['n'] += sum(label_sel & all_choice_hist_same_2back & rate_sel)
-
-            switch_results[group] = {'n_stay_reward_choice': n_stay_reward_choice,
-                              'n_stay_noreward_choice': n_stay_noreward_choice,
-                              'n_stay_reward_block': n_stay_reward_block,
-                              'n_stay_noreward_block': n_stay_noreward_block,
-                              'n_switch_trial_hist_labels': n_switch_trial_hist_labels,
-                              'n_switch_rew_hist_labels_nback': n_switch_rew_hist_labels_nback,
-                              'n_switch_rew_hist_labels_2back': n_switch_rew_hist_labels_2back,
-                              'trans_mats': trans_mats}
+            switch_results[group] = {'n_stay_reward_block': n_stay_reward_block,
+                              'n_stay_noreward_block': n_stay_noreward_block}
 
         # plot results
         # define reusable helper methods
         def comp_p(n_dict): return 0 if n_dict['n'] == 0 else n_dict['k']/n_dict['n']
         def comp_err(n_dict): return abs(utils.binom_cis(n_dict['k'], n_dict['n']) - comp_p(n_dict))
 
-        # need to add enough cols to make the first row always have columns with width ratios of [2/3, 1/3]
-        n_cols = utils.lcm(len(block_rates), 3)
-        n_rows = n_groups+1
+        switch_plot_datasets = {}
+        for group, subj_sess in plot_datasets.items():
+            group_subjs = subj_sess['subjid'].unique()
+            switch_plot_datasets[group] = {label: data[data['subjid'].isin(group_subjs)] for label, data in switch_groups.items()}
 
-        fig = plt.figure(layout='constrained', figsize=(4*len(block_rates), 3.5*n_rows))
-        gs = GridSpec(n_rows, n_cols, figure=fig)
+        outcome_handles = [Line2D([], [], color='black', marker='o', linestyle='none',
+                                  markerfacecolor='black' if rewarded else 'none', label=label)
+                           for rewarded, label in [(True, 'Rewarded'), (False, 'Unrewarded')]]
+        session_handles = [Line2D([], [], color='black', marker=marker, linestyle='none', label=title)
+                           for title, marker in switch_group_shapes.items()]
+        legend_handles = []
+        for title, handles in [('Genotype', genotype_handles), ('Outcome', outcome_handles), ('Session Group', session_handles)]:
+            if handles:
+                legend_handles.append(Line2D([], [], linestyle='none', label=title))
+                legend_handles.extend(handles)
 
-        fig.suptitle('Stay/Switch Probabilities ({}){}'.format(subj, plot_suffix))
+        fig, axs = plt.subplots(1, 2, layout='constrained', sharey=True,
+                                figsize=(max(9, 4+0.6*sum(map(len, switch_x_labels))), max(4, 0.28*len(legend_handles))),
+                                gridspec_kw={'width_ratios': [2, 1]})
+        fig.suptitle('Switch Probabilities ({}){}'.format(subj, plot_suffix))
 
-        # first row, left, is the stay rate by choice probability & block rate
-        split = int(n_cols * 2 / 3)
-        ax = fig.add_subplot(gs[0, :split])
+        for i, group_datasets in enumerate(switch_plot_datasets.values()):
+            color = 'C{}'.format(i)
+            for label, data in group_datasets.items():
+                marker = switch_group_shapes[switch_group_titles[label]]
+                for rewarded in [True, False]:
+                    outcome_data = data[data['rewarded'] == rewarded]
+                    for ax, x_col, group_x_pos in zip(axs, switch_x_cols, switch_group_x_pos):
+                        x_pos = group_x_pos.get(label, {})
+                        rate_trials = outcome_data[outcome_data[x_col].isin(x_pos)]
+                        if rate_trials.empty:
+                            continue
+                        rates = bah.calc_rate_info(rate_trials, 'switched', x_col)
+                        ax.errorbar(rates[x_col].map(x_pos), rates['rate'], yerr=bah.convert_rate_err_to_mat(rates),
+                                    marker=marker, linestyle='none', capsize=4, color=color, alpha=0.6,
+                                    markerfacecolor=color if rewarded else 'none')
 
-        for i, (group, result) in enumerate(switch_results.items()):
-            stay_reward_vals = [comp_p(result['n_stay_reward_choice'][p]) for p in choice_block_probs]
-            stay_reward_err = np.asarray([comp_err(result['n_stay_reward_choice'][p]) for p in choice_block_probs]).T
-            stay_noreward_vals = [comp_p(result['n_stay_noreward_choice'][p]) for p in choice_block_probs]
-            stay_noreward_err = np.asarray([comp_err(result['n_stay_noreward_choice'][p]) for p in choice_block_probs]).T
+        for ax, labels, xlabel in zip(axs, switch_x_labels, ['Choice Reward Probability (Block Probs)', 'Block Reward Probability']):
+            ax.set_xticks(np.arange(len(labels)), labels)
+            ax.set_xlabel(xlabel)
+            if labels:
+                ax.set_xlim(-0.5, len(labels)-0.5)
+            ax.set_ylim(-0.05, 0.6)
+        axs[0].set_ylabel('p(Switch)')
+        legend = axs[1].legend(handles=legend_handles, loc='center left', bbox_to_anchor=(1, 0.5))
+        for entry in legend.get_texts():
+            if entry.get_text() in ['Genotype', 'Outcome', 'Session Group']:
+                entry.set_fontweight('bold')
+        figs[subj].append(fig)
 
-            x_vals = np.arange(len(choice_block_probs))
-
-            ax.errorbar(x_vals, stay_reward_vals, yerr=stay_reward_err, fmt='o', capsize=5, ms=8, label='Rewarded, {}'.format(group), color='C{}'.format(i))
-            ax.errorbar(x_vals, stay_noreward_vals, yerr=stay_noreward_err, fmt='o', capsize=5, ms=8, label='Unrewarded, {}'.format(group),
-                        color='C{}'.format(i), markerfacecolor='white')
-
-        ax.set_ylabel('p(Stay)')
-        ax.set_xlabel('Choice Reward Probability (Block Probs)')
-        ax.set_xticks(x_vals, choice_block_probs)
-        ax.set_xlim(-0.5, len(x_vals)-0.5)
-        ax.set_ylim(0.3, 1.05)
-        ax.legend(loc='best')
-
-        # first row, right, is the stay rate after reward/no reward by block rate only
-        ax = fig.add_subplot(gs[0, split:])
-
-        for i, (group, result) in enumerate(switch_results.items()):
-            stay_reward_vals = [comp_p(result['n_stay_reward_block'][br]) for br in block_rates]
-            stay_reward_err = np.asarray([comp_err(result['n_stay_reward_block'][br]) for br in block_rates]).T
-            stay_noreward_vals = [comp_p(result['n_stay_noreward_block'][br]) for br in block_rates]
-            stay_noreward_err = np.asarray([comp_err(result['n_stay_noreward_block'][br]) for br in block_rates]).T
-
-            x_vals = np.arange(len(block_rates))
-
-            ax.errorbar(x_vals, stay_reward_vals, yerr=stay_reward_err, fmt='o', capsize=5, ms=8, label='Rewarded, {}'.format(group), color='C{}'.format(i))
-            ax.errorbar(x_vals, stay_noreward_vals, yerr=stay_noreward_err, fmt='o', capsize=5, ms=8, label='Unrewarded, {}'.format(group),
-                        color='C{}'.format(i), markerfacecolor='white')
-
-        ax.set_ylabel('p(Stay)')
-        ax.set_xlabel('Block Reward Probability')
-        ax.set_xticks(x_vals, block_rates)
-        ax.set_xlim(-0.5, len(x_vals)-0.5)
-        ax.set_ylim(0.3, 1.05)
-
-        col_width = n_cols // len(block_rates)
-        # next rows are empirical transition matrices
-        for i, (group, result) in enumerate(switch_results.items()):
-            for j, br in enumerate(block_rates):
-                ax = fig.add_subplot(gs[i+1, j*col_width:(j+1)*col_width])
-                p_mat = result['trans_mats'][br]['k']/result['trans_mats'][br]['n']
+        # plot empirical transition probabilities
+        fig, axs = plt.subplots(n_groups, len(switch_groups), layout='constrained', squeeze=False,
+                                figsize=(3*len(switch_groups), 2.7*n_groups))
+        fig.suptitle('Choice Transition Matrices ({}){}'.format(subj, plot_suffix))
+        for i, (group, group_datasets) in enumerate(switch_plot_datasets.items()):
+            for j, (label, data) in enumerate(group_datasets.items()):
+                ax = axs[i,j]
+                data = data.dropna(subset=['chose_high'])
+                high = data['chose_high'].to_numpy(dtype=bool)
+                switched = data['switched'].to_numpy(dtype=bool)
+                counts = np.array([[sum(high & ~switched), sum(high & switched)],
+                                   [sum(~high & switched), sum(~high & ~switched)]])
+                totals = counts.sum(axis=1, keepdims=True)
+                p_mat = np.divide(counts, totals, out=np.full((2,2), np.nan), where=totals>0)
                 plot_utils.plot_value_matrix(p_mat, ax=ax, xticklabels=['high', 'low'], yticklabels=['high', 'low'], cbar=False, cmap='vlag')
-                ax.set_ylabel('Choice Reward Rate')
-                ax.set_xlabel('Next Choice Reward Rate')
-                ax.xaxis.set_label_position('top')
-                ax.set_title('Block Rate {}%, {}'.format(br, group))
-
+                ax.set_xlabel('Next Choice')
+                ax.set_ylabel('{}\nCurrent Choice'.format(group) if j == 0 else 'Current Choice')
+                if i == 0:
+                    ax.set_title(label)
         figs[subj].append(fig)
 
 
-        # Switching probabilities based on choice/reward histories
+        # Switching probabilities by reward and choice history
+        history_group_handles = [Line2D([], [], color='black', marker=marker, linestyle='none', label=label)
+                                 for label, marker in history_shapes.items()]
+        history_handles = [Line2D([], [], linestyle='none', label='Genotype'), *genotype_handles,
+                           Line2D([], [], linestyle='none', label='Session Group'), *history_group_handles]
+        legend_lines = sum(handle.get_label().count('\n') + 1 for handle in history_handles)
+        for (fig_title, rows), row_x_positions in zip(history_figures, history_x_positions):
+            fig_width = max(8, 4+0.34*max(len(labels) for _, _, _, labels in rows))
+            fig_height = len(rows) * max(3, 0.75+0.25*legend_lines)
+            fig, axs = plt.subplots(len(rows), 1, layout='constrained', sharey=True, figsize=(fig_width, fig_height))
+            fig.suptitle('{} ({}){}'.format(fig_title, subj, plot_suffix))
 
-        fig = plt.figure(layout='constrained', figsize=(12, 3.5*(1+n_groups)))
-        gs = GridSpec(1+n_groups, 2, figure=fig, width_ratios=[1,2])
+            for ax, (row_title, xlabel, hist_col, labels), group_x_pos in zip(axs, rows, row_x_positions):
+                for i, group_datasets in enumerate(switch_plot_datasets.values()):
+                    for label, data in group_datasets.items():
+                        x_pos = group_x_pos.get(label, {})
+                        history_trials = data[data[hist_col].isin(x_pos)]
+                        if history_trials.empty:
+                            continue
+                        rates = bah.calc_rate_info(history_trials, 'switched', hist_col)
+                        ax.errorbar(rates[hist_col].map(x_pos), rates['rate'],
+                                    yerr=bah.convert_rate_err_to_mat(rates), marker=history_shapes[label], linestyle='none',
+                                    capsize=4, color='C{}'.format(i), alpha=0.6)
+                ax.set_title(row_title)
+                ax.set_xlabel(xlabel)
+                ax.set_ylabel('p(Switch)')
+                ax.set_xticks(np.arange(len(labels)), labels)
+                if len(labels) > 0:
+                    ax.set_xlim(-0.5, len(labels)-0.5)
+                ax.set_ylim(-0.05, 1.05)
+                ax.set_axisbelow(True)
+                ax.grid(axis='y')
 
-        fig.suptitle('Switch Probabilities by Trial History ({}){}'.format(subj, plot_suffix))
-
-        for i, (group, result) in enumerate(switch_results.items()):
-            # first rows, left is same-side reward history 2 trials back
-            ax = fig.add_subplot(gs[i,0])
-            stay_rew_hist_vals = [[comp_p(result['n_switch_rew_hist_labels_2back'][br][l]) for l in rew_hist_labels_2back] for br in np.append(block_rates, 'all')]
-            stay_rew_hist_err = [np.asarray([comp_err(result['n_switch_rew_hist_labels_2back'][br][l]) for l in rew_hist_labels_2back]).T for br in np.append(block_rates, 'all')]
-
-            plot_utils.plot_stacked_bar(stay_rew_hist_vals, value_labels=np.append(block_rates, 'all'), x_labels=rew_hist_labels_2back, err=stay_rew_hist_err, ax=ax)
-            ax.set_title('Same Side Reward History, {}'.format(group))
-            ax.set_xlabel('Reward History (t-1, t-2)')
-            ax.set_ylabel('p(Switch)')
-            ax.set_ylim(-0.05, 1.05)
-            ax.set_axisbelow(True)
-            ax.grid(axis='y')
-
-            # first rows, right is same-side reward history 3 trials back
-            ax = fig.add_subplot(gs[i,1])
-            stay_rew_hist_vals = [[comp_p(result['n_switch_rew_hist_labels_nback'][br][l]) for l in rew_hist_labels_nback] for br in np.append(block_rates, 'all')]
-            stay_rew_hist_err = [np.asarray([comp_err(result['n_switch_rew_hist_labels_nback'][br][l]) for l in rew_hist_labels_nback]).T for br in np.append(block_rates, 'all')]
-
-            plot_utils.plot_stacked_bar(stay_rew_hist_vals, value_labels=np.append(block_rates, 'all'), x_labels=rew_hist_labels_nback, err=stay_rew_hist_err, ax=ax)
-            ax.set_title('Same Side Reward History, {}'.format(group))
-            ax.set_xlabel('Reward History (t-1 -> t-{})'.format(n_back_hist))
-            ax.set_ylabel('p(Switch)')
-            ax.set_ylim(-0.05, 1.05)
-            ax.set_axisbelow(True)
-            ax.grid(axis='y')
-
-        # last row is choice x reward history
-        ax = fig.add_subplot(gs[n_groups,:])
-        stay_trial_hist_vals = [[comp_p(result['n_switch_trial_hist_labels'][l]) for l in trial_hist_labels] for _, result in switch_results.items()]
-        stay_trial_hist_err = [np.asarray([comp_err(result['n_switch_trial_hist_labels'][l]) for l in trial_hist_labels]).T for _, result in switch_results.items()]
-
-        #comp_err(n_switch_trial_hist_labels['AAA'])
-
-        plot_utils.plot_stacked_bar(stay_trial_hist_vals, x_labels=trial_hist_labels, err=stay_trial_hist_err, value_labels=list(switch_results.keys()), ax=ax)
-        ax.set_title('Choice/Outcome History Relative to Previous Trial Choice')
-        ax.set_xlabel('Choice/Outcome History (t-1 -> t-{})'.format(n_back_hist))
-        ax.set_ylabel('p(Switch)')
-        ax.set_ylim(-0.05, 1.05)
-        ax.set_xlim(-0.5, len(trial_hist_labels)-0.5)
-        ax.set_axisbelow(True)
-        ax.grid(axis='y')
-
-        figs[subj].append(fig)
+            legend = axs[0].legend(handles=history_handles, loc='center left', bbox_to_anchor=(1, 0.5))
+            for entry in legend.get_texts():
+                if entry.get_text() in ['Genotype', 'Session Group']:
+                    entry.set_fontweight('bold')
+            figs[subj].append(fig)
 
         ## Simple summary of choice behavior
 
@@ -662,8 +851,9 @@ def analyze_choice_behavior(sess_data, n_back_hist=3, plot_simple_summary=False,
 
             ax = fig.add_subplot(gs[0, 0])
 
-            for group, result in results.items():
-                data = result['choose_high_trial_probs']['block_prob']
+            for group, subj_sess in plot_datasets.items():
+                subj_sess_resp = subj_sess[subj_sess['choice'] != 'none']
+                data = bah.calc_rate_info(subj_sess_resp, 'chose_high', 'block_prob')
                 x_labels = data['block_prob']
                 x_vals = np.arange(len(x_labels))
 
@@ -1138,14 +1328,12 @@ def logit_regress_side_choice(sess_data, n_back=5, separate_block_rates=True, in
         if subj == 'all' and subj_groups is not None:
             plot_datasets = {group: sess_data[sess_data['subjid'].isin(group_subjs)]
                              for group, group_subjs in subj_groups.items()}
-            n_groups = len(subj_groups.items())
         else:
             if subj == 'all':
                 subj_sess = sess_data
             else:
                 subj_sess = sess_data[sess_data['subjid'] == subj]
             plot_datasets = {subj: subj_sess}
-            n_groups = 1
 
         results = {}
 
@@ -1175,7 +1363,7 @@ def logit_regress_side_choice(sess_data, n_back=5, separate_block_rates=True, in
 
             predictor_labels = utils.flatten([[label.format(i) for label in label_list] for i in range(-1, -n_back-1, -1)])
 
-            reg_results = []
+            reg_results = {}
 
             for reg_group in reg_groups:
 
@@ -1303,6 +1491,8 @@ def logit_regress_side_choice(sess_data, n_back=5, separate_block_rates=True, in
 
                                 predictor_mat.append(block_mat)
 
+                if not any(len(predictors) for predictors in predictor_mat):
+                    continue
                 predictor_mat = np.vstack(predictor_mat)
                 choice_mat = np.vstack(choice_mat).reshape(-1)
 
@@ -1338,56 +1528,67 @@ def logit_regress_side_choice(sess_data, n_back=5, separate_block_rates=True, in
                 print(fit_res.summary())
                 # mfx = fit_res.get_margeff()
                 # print(mfx.summary())
-                reg_results.append(fit_res)
+                reg_results[reg_group] = fit_res
 
             results[group] = reg_results
 
         # plot regression coefficients over trials back
-        fig, axs = plt.subplots(n_groups, len(reg_groups), layout='constrained', figsize=(4*len(reg_groups), 4), sharey=True)
+        if not any(results.values()):
+            continue
+        overlay_groups = len(results) > 1
+        fig_width = 4*len(reg_groups) + (2 if overlay_groups else 0)
+        fig, axs = plt.subplots(1, len(reg_groups), layout='constrained', figsize=(fig_width, 4), sharey=True, squeeze=False)
         fig.suptitle('Left Choice Regression Coefficients ({}){}'.format(subj, plot_suffix))
 
-        if len(reg_groups) == 1:
-            axs = np.array([axs])
-
-        axs = axs.reshape(n_groups, len(reg_groups))
-
+        group_shapes = _session_group_shapes(results)
+        comp_lines = ['-', '--', ':', '-.']
+        group_styles = {group: comp_lines[i] if i < len(comp_lines) else (0, (i+1, 2, 1, 2))
+                        for i, group in enumerate(results)}
+        pred_labels = [label.replace(' ({})', '') for label in label_list]
         x_vals = np.arange(n_back)+1
 
-        for i, (subj_group, reg_results) in enumerate(results.items()):
-            for j, reg_group in enumerate(reg_groups):
-
-                fit_res = reg_results[j]
+        for ax, reg_group in zip(axs[0], reg_groups):
+            title = 'Block Rate: {}'.format(reg_group)
+            ax.set_title(title if overlay_groups else '{}, {}'.format(title, next(iter(results))))
+            plot_utils.plot_dashlines(0, dir='h', ax=ax)
+            for subj_group, reg_results in results.items():
+                if reg_group not in reg_results:
+                    continue
+                fit_res = reg_results[reg_group]
                 params = fit_res.params
-                cis = fit_res.conf_int(0.05)
-
-                ax = axs[i,j]
-                ax.set_title('Block Rate: {}, {}'.format(reg_group, subj_group))
-                plot_utils.plot_dashlines(0, dir='h', ax=ax)
+                cis = fit_res.conf_int(0.05) if plot_cis else None
+                marker = group_shapes[subj_group]
+                linestyle = group_styles[subj_group]
 
                 # plot constant
                 key = 'const'
-                if plot_cis:
-                    ax.errorbar(0, params[key], yerr=np.abs(cis.loc[key,:] - params[key]).to_numpy()[:,None], fmt='o', capsize=4, label='bias')
-                else:
-                    ax.errorbar(0, params[key], fmt='o', label='bias')
+                bias_err = np.abs(cis.loc[key,:] - params[key]).to_numpy()[:,None] if plot_cis else None
+                ax.errorbar(0, params[key], yerr=bias_err, marker=marker, linestyle='none', capsize=4, color='C0', label='bias')
 
-                row_labels = params.index.to_numpy()
-                for j, pred_label in enumerate(label_list):
-                    pred_label = pred_label.replace(' ({})', '')
-                    pred_row_labels = [label for label in row_labels if pred_label == re.sub(r' \(.*\)', '', label)]
-
+                for i, pred_label in enumerate(pred_labels, 1):
+                    pred_row_labels = [label for label in params.index if pred_label == re.sub(r' \(.*\)', '', label)]
                     pred_params = params[pred_row_labels].to_numpy()
-                    pred_cis = cis.loc[pred_row_labels,:].to_numpy()
+                    pred_err = np.abs(cis.loc[pred_row_labels,:].to_numpy() - pred_params[:,None]).T if plot_cis else None
+                    ax.errorbar(x_vals, pred_params, yerr=pred_err, marker=marker, linestyle=linestyle,
+                                capsize=4, color='C{}'.format(i), label=pred_label)
 
-                    if plot_cis:
-                        ax.errorbar(x_vals, pred_params, yerr=np.abs(pred_cis - pred_params[:,None]).T, fmt='o-', capsize=4, label=pred_label)
-                    else:
-                        ax.errorbar(x_vals, pred_params, fmt='o-', label=pred_label)
-
-                ax.set_ylabel('Coefficient')
-                ax.set_xlabel('Trials Back')
-                ax.tick_params(labelbottom=True, labelleft=True)
+            ax.set_ylabel('Coefficient')
+            ax.set_xlabel('Trials Back')
+            ax.tick_params(labelbottom=True, labelleft=True)
+            if not overlay_groups and ax.containers:
                 ax.legend(loc='best')
+
+        if overlay_groups:
+            legend_handles = [Line2D([], [], linestyle='none', label='Coefficient')]
+            legend_handles.extend(Line2D([], [], color='C{}'.format(i), marker='o', linestyle='none', label=label)
+                                  for i, label in enumerate(['bias', *pred_labels]))
+            legend_handles.append(Line2D([], [], linestyle='none', label='Subject Group'))
+            legend_handles.extend(Line2D([], [], color='black', marker=group_shapes[group], linestyle=linestyle, label=group)
+                                  for group, linestyle in group_styles.items())
+            legend = axs[0,-1].legend(handles=legend_handles, loc='center left', bbox_to_anchor=(1, 0.5))
+            for entry in legend.get_texts():
+                if entry.get_text() in ['Coefficient', 'Subject Group']:
+                    entry.set_fontweight('bold')
 
 
 def logit_regress_stay_choice(sess_data, n_back=5, separate_block_rates=True, fit_switches=False, include_unreward=False, include_choice=True,
@@ -1762,3 +1963,83 @@ def analyze_choice_time_effects(sess_data, time_col, time_bin_edges, ind_subj=Tr
         ax.legend(loc='best')
 
 
+
+
+# %% Session Choice Plotting Methods
+
+def plot_session_choices(sess_data, title_prefix='', n_sess=np.inf, plot_by_trial=False, ):
+    # Choice bar coordinates are the start, unrewarded tip, and rewarded tip.
+    rewarded_bar_height = 0.4
+    right_y, left_y = 0, 1
+    half_height = rewarded_bar_height / 2
+    choice_y = {'right': (right_y+half_height, right_y, right_y-half_height),
+                'left': (left_y-half_height, left_y, left_y+half_height)}
+
+    block_label_y = 1.4
+    y_limits = (-0.3, 1.6)
+
+    sess_ids = sess_data['sessid'].unique()
+    if n_sess < len(sess_ids):
+        sess_ids = sess_ids[:n_sess]
+
+    sort_col = 'trial' if plot_by_trial else 'trialtime'
+    for sess_id in sess_ids:
+        trial_data = sess_data[sess_data['sessid'] == sess_id].sort_values(sort_col, kind='stable')
+        if plot_by_trial:
+            trial_x = choice_x = trial_data['trial'].to_numpy()
+        else:
+            trial_x = bah.get_beh_trial_start_ts(trial_data)[sess_id]
+            choice_x = trial_x
+            if 'response_time' in trial_data:
+                response_times = pd.to_numeric(trial_data['response_time'], errors='coerce').fillna(0).to_numpy(dtype=float)
+                choice_x = trial_x + response_times
+
+        # get block transitions
+        block_start_sel = trial_data['block_trial'].eq(1).fillna(False).to_numpy(dtype=bool, copy=True)
+        block_start_sel[0] = True
+        block_switch_x = np.append(trial_x[block_start_sel], max(trial_x[-1], np.max(choice_x)))
+        block_rates = trial_data.loc[block_start_sel, 'side_prob']
+        if 'high_side' in trial_data:
+            left_high = trial_data.loc[block_start_sel, 'high_side'].eq('left')
+        else:
+            side_probs = block_rates.str.partition('/')
+            left_high = pd.to_numeric(side_probs[0], errors='coerce') > pd.to_numeric(side_probs[2], errors='coerce')
+
+        fig, ax = plt.subplots(figsize=(12,3), layout='constrained')
+        fig.suptitle('{}Session {}'.format(title_prefix, sess_id))
+        ax.set_xlabel('Trial Number' if plot_by_trial else 'Time (s)')
+        if plot_by_trial:
+            ax.xaxis.set_major_locator(ticker.MaxNLocator(integer=True))
+        ax.set_title('Choices')
+        ax.set_yticks([right_y, left_y], labels=['Chose Right', 'Chose Left'])
+        ax.set_ylim(*y_limits)
+        ax.margins(x=0.01)
+
+        _draw_choices(trial_data, choice_x, choice_y, ax)
+        _draw_blocks(block_switch_x, block_rates, left_high.fillna(False), block_label_y, ax)
+
+
+def _draw_choices(trial_data, choice_x, choice_y, ax):
+    rewarded = trial_data['rewarded'].eq(True).fillna(False).to_numpy(dtype=bool)
+    choice_outcome_lines = np.full((2, len(trial_data)), np.nan)
+    for side, (start_y, unrewarded_y, rewarded_y) in choice_y.items():
+        side_sel = trial_data['choice'].eq(side).fillna(False).to_numpy(dtype=bool)
+        choice_outcome_lines[0,side_sel] = start_y
+        choice_outcome_lines[1,side_sel] = np.where(rewarded[side_sel], rewarded_y, unrewarded_y)
+
+    choice_sel = ~np.isnan(choice_outcome_lines[0,:])
+    ax.vlines(x=choice_x[choice_sel], ymin=choice_outcome_lines[0,choice_sel], ymax=choice_outcome_lines[1,choice_sel],
+              color='gray', label='Choices')
+
+
+def _draw_blocks(block_switch_x, block_rates, left_high, block_label_y, ax):
+    for start, end, shade in zip(block_switch_x[:-1], block_switch_x[1:], left_high):
+        if shade:
+            ax.axvspan(start, end, color='gray', alpha=0.3, zorder=0)
+    block_switch_mids = np.diff(block_switch_x)/2 + block_switch_x[:-1]
+
+    for idx, rate in zip(block_switch_mids, block_rates):
+        ax.text(idx, block_label_y, rate, horizontalalignment='center', fontsize=10)
+
+    ax.update_datalim([[block_switch_x[0], 0], [block_switch_x[-1], 0]], updatey=False)
+    ax.autoscale_view(scaley=False)

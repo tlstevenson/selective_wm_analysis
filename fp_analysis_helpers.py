@@ -1178,64 +1178,6 @@ def view_signal(processed_signals, t, signal_type, title=None, dec=10, vert_mark
         ax.set_ylabel(ylabel)
 
 
-# def plot_aligned_signals(signal_dict, t, title, sub_titles_dict, x_label, y_label,
-#                          cmap = 'viridis', outlier_thresh=10, trial_markers=None):
-#     ''' Plot aligned signals in the given nested dictionary where the first set of keys define the rows and the
-#         second set of keys in the dictionaries indexed by the first set of keys define the columns
-
-#         In each 'cell' will plot a heatmap of the aligned signals above an average signal trace
-#     '''
-
-#     outer_keys = [k for k in signal_dict.keys() if k != 't']
-#     n_rows = len(outer_keys)
-#     n_cols = len(signal_dict[outer_keys[0]])
-
-#     fig, axs = plt.subplots(n_rows*2, n_cols, height_ratios=np.tile([3,2], n_rows),
-#                             figsize=(5*n_cols, 4*n_rows), layout='constrained')
-
-#     plt.suptitle(title)
-
-#     for i, key in enumerate(outer_keys):
-
-#         # remove outliers in z-score space
-#         z_signals = [utils.z_score(signal) for signal in signal_dict[key].values() if len(signal) > 0]
-#         signals_no_outliers = {}
-#         for j, (name, signal) in enumerate(signal_dict[key].items()):
-#             if len(signal) > 0:
-#                 signal_no_outliers = signal.copy()
-#                 signal_no_outliers[np.abs(z_signals[j]) > outlier_thresh] = np.nan
-#                 signals_no_outliers[name] = signal_no_outliers
-#             else:
-#                 signals_no_outliers[name] = signal
-
-#         max_act = np.max([np.max(signal[~np.isnan(signal)]) for signal in signals_no_outliers.values() if len(signal) > 0])
-#         min_act = np.min([np.min(signal[~np.isnan(signal)]) for signal in signals_no_outliers.values() if len(signal) > 0])
-
-#         # plot average signals first to get the x axis labels for the heatmap
-#         for j, (name, signal) in enumerate(signals_no_outliers.items()):
-#             hm_ax = axs[i*2, j]
-#             hm, _ = plot_utils.plot_stacked_heatmap_avg(signal, t, hm_ax, axs[i*2+1, j],
-#                                              x_label=x_label, y_label=y_label,
-#                                              title='{} {}'.format(key, sub_titles_dict[name]),
-#                                              show_cbar=False, cmap=cmap, vmax=max_act, vmin=min_act)
-
-#             # plot any horizontal trial markers
-#             if not trial_markers is None:
-#                 if name in trial_markers:
-#                     for t_idx in trial_markers[name]:
-#                         hm_ax.axhline(t_idx - 0.5, dashes=[4, 4], c='k', lw=1)
-
-#         # share y axis for all average rate plots
-#         # find largest y range
-#         min_y = np.min([ax.get_ylim()[0] for ax in axs[i*2+1, :]])
-#         max_y = np.max([ax.get_ylim()[1] for ax in axs[i*2+1, :]])
-#         for j in range(axs.shape[1]):
-#             axs[i*2+1, j].set_ylim(min_y, max_y)
-
-#         # create color bar legend for heatmap plots
-#         fig.colorbar(hm, ax=axs[i*2,:].ravel().tolist(), label=y_label)
-
-
 def plot_avg_signals(data_mat_dict, parent_groups, parent_group_titles, plot_groups, plot_group_titles, plot_group_labels, t, title, x_label, y_label,
                      parents_on_rows=True, xlims=None, dashlines=None, x_ticks=None, plot_x0=True, legend_params=None, use_se=True,
                      group_colors=None, weights_dict=None, ph=3.5, pw=5):
@@ -1269,12 +1211,7 @@ def plot_avg_signals(data_mat_dict, parent_groups, parent_group_titles, plot_gro
         n_rows = len(plot_groups)
         sharey='col'
 
-    fig, axs = plt.subplots(n_rows, n_cols, figsize=(pw*n_cols, ph*n_rows), layout='constrained', sharey=sharey)
-
-    if n_rows == 1:
-        axs = axs[None,:]
-    if n_cols == 1:
-        axs = axs[:,None]
+    fig, axs = plt.subplots(n_rows, n_cols, figsize=(pw*n_cols, ph*n_rows), layout='constrained', squeeze=False, sharey=sharey)
 
     fig.suptitle(title)
 
@@ -1380,12 +1317,7 @@ def plot_avg_signals_multi_align(data_mat_dict, aligns, parent_groups, parent_gr
         n_rows = len(plot_groups)
         sharey='col'
 
-    fig, axs = plt.subplots(n_rows, n_cols, figsize=(pw*n_cols, ph*n_rows), layout='constrained', sharey=sharey)
-
-    if n_rows == 1:
-        axs = axs[None, :]
-    if n_cols == 1:
-        axs = axs[:, None]
+    fig, axs = plt.subplots(n_rows, n_cols, figsize=(pw*n_cols, ph*n_rows), layout='constrained', squeeze=False, sharey=sharey)
 
     fig.suptitle(title)
 
@@ -1456,6 +1388,99 @@ def plot_avg_signals_multi_align(data_mat_dict, aligns, parent_groups, parent_gr
                         ax.legend(**legend_params[align])
                 else:
                     ax.legend(loc='best')
+
+    return fig, plotted
+
+
+def plot_avg_signals_by_panel(panels, title, y_label, parents_on_rows=True, use_se=True, ph=3.5, pw=5):
+    ''' Plot average signals for a rectangular grid of panels indexed by parent, then condition.
+
+        Each panel has a title, x_label, and a list of traces. Optional panel keys are xlims,
+        dashlines, x_ticks (a dict of ticks and labels), plot_x0 (default True), and legend_params
+        (a dict of legend options or False). An xlims pair crops each trace to the inclusive
+        interval. A missing or None xlims uses all samples.
+
+        Each trace has its own time vector (t) and trials-by-time matrix (mat), with optional
+        weights, label, color, and linestyle. Traces on the same panel share an x-axis reference.
+        Returns the figure and whether at least one trace was drawn.
+    '''
+
+    if len(panels) == 0 or len(panels[0]) == 0 or any(len(p) != len(panels[0]) for p in panels):
+        raise ValueError('panels must be a non-empty rectangular grid')
+
+    if parents_on_rows:
+        n_rows, n_cols = len(panels), len(panels[0])
+        sharey = 'row'
+    else:
+        n_rows, n_cols = len(panels[0]), len(panels)
+        sharey = 'col'
+
+    fig, axs = plt.subplots(n_rows, n_cols, figsize=(pw*n_cols, ph*n_rows), layout='constrained', squeeze=False, sharey=sharey)
+    fig.suptitle(title)
+
+    calc_error = utils.stderr if use_se else np.std
+    calc_weighted_error = utils.weighted_se if use_se else utils.weighted_std
+    plotted = False
+
+    for i, parent_panels in enumerate(panels):
+        for j, panel in enumerate(parent_panels):
+            ax = axs[i,j] if parents_on_rows else axs[j,i]
+            ax.set_title(panel['title'])
+            ax.set_xlabel(panel['x_label'])
+
+            if j == 0:
+                ax.set_ylabel(y_label)
+            else:
+                ax.yaxis.set_tick_params(which='both', labelleft=True)
+
+            dashlines = panel.get('dashlines')
+            if dashlines is not None:
+                plot_utils.plot_dashlines(dashlines, ax=ax)
+
+            if panel.get('plot_x0', True):
+                plot_utils.plot_x0line(ax=ax)
+
+            xlims = panel.get('xlims')
+            with warnings.catch_warnings():
+                # A time point can be NaN across all trials.
+                warnings.simplefilter('ignore', RuntimeWarning)
+
+                for trace in panel['traces']:
+                    mat = np.asarray(trace['mat'])
+                    if mat.size == 0:
+                        continue
+
+                    t = np.asarray(trace['t'])
+                    # Crop each trace before plotting so the y-axis scales to the visible data.
+                    t_sel = slice(None) if xlims is None else (t >= xlims[0]) & (t <= xlims[1])
+                    plot_t = t[t_sel]
+                    if plot_t.size == 0:
+                        continue
+
+                    w = trace.get('weights')
+                    if w is None:
+                        avg = np.nanmean(mat, axis=0)
+                        error = calc_error(mat, axis=0)
+                    else:
+                        avg = utils.weighted_mean(mat, w, axis=0)
+                        error = calc_weighted_error(mat, w, axis=0)
+
+                    plot_utils.plot_psth(plot_t, avg[t_sel], error[t_sel], ax, plot_x0=False,
+                                         label=trace.get('label'), color=trace.get('color'),
+                                         linestyle=trace.get('linestyle'))
+                    plotted = True
+
+            x_ticks = panel.get('x_ticks')
+            if x_ticks is not None:
+                ax.set_xticks(x_ticks['ticks'])
+                ax.set_xticklabels(x_ticks['labels'])
+
+            legend_params = panel.get('legend_params')
+            if legend_params is None:
+                if ax.get_legend_handles_labels()[0]:
+                    ax.legend(loc='best')
+            elif legend_params is not False:
+                ax.legend(**legend_params)
 
     return fig, plotted
 
@@ -1732,10 +1757,15 @@ def get_base_figure_save_path():
     return path.join(utils.get_user_home(), 'FP Images')
 
 
-def get_figure_save_path(behavior, subj_ids, filename=''):
+def get_figure_save_path(behavior, subj_ids, filename='', add_subpaths=None):
+    """Build the figure path with optional relative subfolders under the subject folder."""
     # make sure subject id is a string
     subj_ids = str(subj_ids) if not utils.is_list(subj_ids) else '_'.join([str(i) for i in sorted(subj_ids)])
-    return path.join(get_base_figure_save_path(), behavior, subj_ids, filename)
+    if add_subpaths is None:
+        add_subpaths = []
+    elif not utils.is_list(add_subpaths):
+        add_subpaths = [add_subpaths]
+    return path.join(get_base_figure_save_path(), behavior, subj_ids, *add_subpaths, filename)
 
 
 def generate_figure_ppt(save_path, group_by=None, behaviors=None, subjects=None, alignments=None, filenames=None, signal_types=None):

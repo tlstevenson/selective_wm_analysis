@@ -6,9 +6,11 @@ Created on Thu Sep 24 21:53:12 2026
 """
 
 import matplotlib.pyplot as plt
+from os import path
+this_dir = path.dirname(path.abspath(__file__))
 
 plt.rcdefaults()
-plt.style.use('plot_style.mplstyle')
+plt.style.use(path.join(this_dir, 'plot_style.mplstyle'))
 
 # fig, ax = plt.subplots(layout='constrained')
 

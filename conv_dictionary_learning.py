@@ -19,6 +19,7 @@ from scipy.sparse.linalg import LinearOperator, lsmr
 import matplotlib.pyplot as plt
 from collections.abc import Callable
 import time
+import math
 
 ArrayLike = Union[np.ndarray, torch.Tensor]
 
@@ -276,7 +277,7 @@ def apply_mixing_adjoint(X: torch.Tensor, W_mix: torch.Tensor, zero_idx=None) ->
 
 
 def solve_loadings(X: torch.Tensor, W_mix: torch.Tensor, H0: torch.Tensor=None, zero_idx=None,
-                   maxiter=None, atol=1e-2, btol=1e-2, verbose=False):
+                   maxiter=None, atol=1e-6, btol=1e-6, ridge_lam=1, verbose=False):
     """
     Solve for H given X and fixed W_mix using LSMR
 
@@ -334,8 +335,8 @@ def solve_loadings(X: torch.Tensor, W_mix: torch.Tensor, H0: torch.Tensor=None, 
         H0 = torch.nan_to_num(H0, nan=0.0)
         H0 = H0.reshape(-1)
 
-    H, *stats = torch_lsmr(apply_A, apply_AT, X_filled.reshape(-1),
-                           x0=H0, maxiter=maxiter, atol=atol, btol=btol, verbose=verbose)
+    H, *stats = torch_lsmr(apply_A, apply_AT, (X_filled * obs_mask.unsqueeze(0)).reshape(-1),
+                           x0=H0, maxiter=maxiter, atol=atol, btol=btol, damp=np.sqrt(ridge_lam), verbose=verbose)
 
     H = H.reshape(K, -1)
     # replace the nans where they would be after demixing
@@ -348,6 +349,7 @@ def solve_loadings(X: torch.Tensor, W_mix: torch.Tensor, H0: torch.Tensor=None, 
         H[:, -h_right_pad:] = torch.nan
 
     return H, stats
+
 
 def sort_kernels_by_region_ev(ev):
     """
@@ -378,18 +380,35 @@ def sort_kernels_by_region_ev(ev):
             idx = region_order[rank, region]
 
             if not used[idx]:
-                order.append(idx)
+                order.append(int(idx))
                 used[idx] = True
 
-    return torch.asarray(order)
+    return order
 
-def find_unique_kernels(X: ArrayLike, W_mix: ArrayLike, zero_idx=None, ev_thresh=0.02,
-                        order=None, atol=1e-4, btol=1e-4, ridge_lam=0.1, verbose=False):
+
+def rescale_w(W_mix):
+    ''' Rescale mixing kernels to the median finite, nonzero kernel RMS. '''
+
+    W_mix = to_tensor(W_mix)
+    mix_rms = W_mix.square().mean(dim=(1,2)).sqrt()
+    valid = torch.isfinite(mix_rms) & (mix_rms > 0)
+    if torch.any(valid):
+        median_rms = torch.quantile(mix_rms[valid], q=0.5)
+        scale = torch.ones_like(mix_rms)
+        scale[valid] = median_rms / mix_rms[valid]
+        W_mix *= scale.view(-1, 1, 1)
+
+    return W_mix
+
+
+def find_unique_kernels(X: ArrayLike, W_mix: ArrayLike, zero_idx=None, marginal_thresh=0.05,
+                        order=None, atol=1e-5, btol=1e-5, h_ridge_lam=1, w_ridge_lam=0.1, verbose=False, score_mask=None):
     """
     Identify redundant mixing kernels using marginal explained variance
-    and loading similarity.
 
-    A candidate kernel is rejected if its marginal explained variance is below ev_thresh
+    When an omission stays within the per-region marginal threshold, a swap
+    can be accepted if it improves overall EV over the current set. The final
+    pruning pass also ranks eligible omissions by overall EV.
 
     Kernels are initially ordered by their explained variance when fit individually to the full data.
 
@@ -399,296 +418,383 @@ def find_unique_kernels(X: ArrayLike, W_mix: ArrayLike, zero_idx=None, ev_thresh
         Observed signals.
     W_mix : (K,R,L) torch.Tensor
         Candidate mixing kernels.
-    ev_thresh : float, optional
-        Minimum marginal explained variance required for a kernel to be accepted
+    marginal_thresh : float, optional
+        Threshold for adding kernels and maximum per-region EV loss relative
+        to the expanded set for a swap.
+    prune_thresh : float, optional
+        Maximum per-region EV loss for each final pruning step and across the
+        entire pruning pass. At least one kernel is retained.
     order : ArrayLike, optional
         The order with which to sequentially add the kernels
     atol, btol : float
         LSMR convergence tolerances.
     ridge_lam : float
         Ridge penalty for solving W_demix and W_mix
+    score_mask : (T,) array-like, optional
+        Epoch samples to score, excluding outputs without complete input
+        support. Unselected finite samples remain available as convolutional
+        context when fitting loadings and demixing filters.
 
     Returns
     -------
     keep : (K,) torch.Tensor
         Boolean mask indicating retained kernels.
-    results: dict containing the reduced 'W_mix' and 'H' in order of individual explained variance
-    details: dict containing 'individual_ev', 'marginal_ev', and 'individual_H'
+    results: dict containing the retained model, including per-region 'ev' and
+        'ev_est' and their pooled counterparts 'ev_total' and 'ev_est_total'
+    details: dict containing individual EV, candidate selection history, and final pruning details
     """
 
     print('Finding unique kernels...')
 
     X = to_tensor(X)
-    W_mix = to_tensor(W_mix)
+    W_mix = rescale_w(W_mix)
 
     K, R, L = W_mix.shape
 
     with torch.no_grad():
 
-        # Total variance in each channel of X
-        X_mean = X.nanmean(dim=1, keepdim=True)
-        full_se = (X - X_mean)**2
+        # Determine samples with valid support
+        support = torch.isfinite(X).all(dim=0).to(X.dtype).reshape(1,1,-1)
+        footprint = torch.ones((1,1,L), dtype=X.dtype, device=X.device)
+        for operation in ['demix', 'mix']:
+            padding = get_padding(L, zero_idx=zero_idx, operation=operation)
+            support = (F.conv1d(F.pad(support, padding), footprint) == L).to(X.dtype)
+        support = support.reshape(-1).bool()
 
-        def channel_explained_variance(X_hat):
-            residual_se = (X - X_hat)**2
+        if score_mask is None:
+            score_mask = support
+        else:
+            score_mask = support & torch.as_tensor(score_mask, dtype=torch.bool, device=X.device)
+
+        X_score = X.masked_fill(~score_mask, torch.nan)
+        X_mean = X_score.nanmean(dim=1, keepdim=True)
+        full_se = (X_score - X_mean)**2
+
+        def explained_variance(X_hat):
+            residual_se = (X_score - X_hat)**2
+
             valid = torch.all(full_se.isfinite(), dim=0) & torch.all(residual_se.isfinite(), dim=0)
-            return 1 - (residual_se[:,valid].sum(dim=1) / full_se[:,valid].sum(dim=1))
+
+            residual_ss = residual_se[:,valid].sum(dim=1)
+            total_ss = full_se[:,valid].sum(dim=1)
+            return 1 - residual_ss / total_ss, 1 - residual_ss.sum() / total_ss.sum()
+
+        def fit_kernel_set(indices):
+            W = W_mix[indices,:,:]
+            # H0 changes the center of the damped loading solve, so omit it for comparable subset fits and to permit reuse of accepted models.
+            H, stats = solve_loadings(X, W, zero_idx=zero_idx, atol=atol, btol=btol, ridge_lam=h_ridge_lam, verbose=verbose)
+            W_demix = solve_demixing(X, H, L, zero_idx=zero_idx, ridge_lam=w_ridge_lam)
+            H_demix = extract_sources(X, W_demix, zero_idx=zero_idx)
+            # ev, ev_total = explained_variance(reconstruct(H, W, zero_idx=zero_idx))
+            ev_est, ev_est_total = explained_variance(reconstruct(H_demix, W, zero_idx=zero_idx))
+            return {'W_mix': W, 'H_lsq': H, 'W_demix_est': W_demix, 'H_est': H_demix,
+                    'ev_est': ev_est, 'ev_est_total': ev_est_total} # , 'ev': ev, 'ev_total': ev_total,
 
         # Fit each kernel independently and optionally rank by individual EV
 
         start = time.perf_counter()
 
-        individual_ev = torch.empty((K,R), dtype=X.dtype, device=X.device)
-        individual_ev_demix = torch.empty((K,R), dtype=X.dtype, device=X.device)
-        individual_H = []
-
-        for k in range(K):
-            W_mix_k = W_mix[k:k+1,:,:]
-
-            H_k, stats = solve_loadings(X, W_mix_k, atol=atol, btol=btol, verbose=verbose, zero_idx=zero_idx)
-            W_demix_k = solve_demixing(X, H_k, L, zero_idx=zero_idx, ridge_lam=ridge_lam)
-            H_demix_k = extract_sources(X, W_demix_k, zero_idx=zero_idx)
-            X_hat = reconstruct(H_k, W_mix_k, zero_idx=zero_idx)
-            X_hat_demix = reconstruct(H_demix_k, W_mix_k, zero_idx=zero_idx)
-
-            iter_ev = channel_explained_variance(X_hat)
-            iter_ev_demix = channel_explained_variance(X_hat_demix)
-
-            individual_ev[k,:] = iter_ev
-            individual_ev_demix[k,:] = iter_ev_demix
-            individual_H.append(H_k[0])
-
-        individual_H = torch.stack(individual_H)
+        individual_models = [fit_kernel_set([k]) for k in range(K)]
+        # individual_ev = torch.stack([model['ev'] for model in individual_models])
+        individual_ev_demix = torch.stack([model['ev_est'] for model in individual_models])
 
         print('  Fit individual kernels in {:.1f} s'.format(time.perf_counter()-start))
 
         if order is None:
-            order = sort_kernels_by_region_ev(individual_ev)
+            order = sort_kernels_by_region_ev(individual_ev_demix)
 
-        # Sequentially add kernels and check for exclusion criteria
-
-        keep = torch.zeros(K, dtype=torch.bool, device=X.device)
-        marginal_ev = torch.empty((K,R), dtype=X.dtype, device=X.device)
-        marginal_ev_demix = torch.empty((K,R), dtype=X.dtype, device=X.device)
+        marginal_ev = torch.full((K,R), torch.nan, dtype=X.dtype)
+        marginal_ev_demix = torch.full_like(marginal_ev, torch.nan)
 
         # Always accept the first kernel
         idx = order[0]
-        keep[idx] = True
-        prev_ev = individual_ev[idx,:]
-        prev_ev_demix = individual_ev_demix[idx,:]
-        marginal_ev[idx,:] = prev_ev
-        marginal_ev_demix[idx,:] = prev_ev_demix
-        iter_ev = [prev_ev]
-        iter_ev_demix = [prev_ev_demix]
+        current_indices = [idx]
+        current = individual_models[idx]
+        # marginal_ev[idx,:] = current['ev']
+        marginal_ev_demix[idx,:] = current['ev_est']
+        # iter_ev = [current['ev']]
+        iter_ev_demix = [current['ev_est']]
+        removal_details = []
 
-        H_current = individual_H[idx:idx+1]
-        W_current = W_mix[idx:idx+1,:,:]
-        best_demix_W_mix = W_current
-        best_H_demix = H_current
-        best_W_demix = None
-
-        print('  Sequentially adding kernels')
-        print('    Kept kernel {}. Average EV: {:.3f}'.format(idx, prev_ev.mean()))
+        print('  Adding kernels with one leave-one-out comparison per candidate')
+        print('    Kept kernel {}. Overall EV: {:.3f}'.format(idx, current['ev_est_total']))
         start = time.perf_counter()
 
         for idx in order[1:]:
+            candidate_indices = current_indices + [idx]
+            expanded = fit_kernel_set(candidate_indices)
+            n_candidate = len(candidate_indices)
+            removal_ev = torch.empty((n_candidate,R), dtype=X.dtype, device=X.device)
+            removal_ev_demix = torch.empty_like(removal_ev)
 
-            # add the next kernel to the candidate set
-            W_candidate = torch.cat([W_current, W_mix[idx:idx+1,:,:]])
-            H0 = torch.cat([H_current, individual_H[idx:idx+1]])
+            # Leaving out the new candidate is exactly the accepted prior model.
+            # removal_ev[-1,:] = expanded['ev'] - current['ev']
+            removal_ev_demix[-1,:] = expanded['ev_est'] - current['ev_est']
+            # marginal_ev[idx,:] = removal_ev[-1,:]
+            marginal_ev_demix[idx,:] = removal_ev_demix[-1,:]
 
-            # Jointly solve for all loadings in the current candidate set
-            H_candidate, stats = solve_loadings(X, W_candidate, H0=H0, zero_idx=zero_idx, atol=atol, btol=btol, verbose=verbose)
+            # Calculate every omission's marginal EV before choosing a removal.
+            subset_models = []
+            for pos in range(n_candidate - 1):
+                subset = candidate_indices[:pos] + candidate_indices[pos+1:]
+                trial = individual_models[subset[0]] if len(subset) == 1 else fit_kernel_set(subset)
+                # removal_ev[pos,:] = expanded['ev'] - trial['ev']
+                removal_ev_demix[pos,:] = expanded['ev_est'] - trial['ev_est']
+                subset_models.append(trial)
+            subset_models.append(current)
 
-            W_demix = solve_demixing(X, H_candidate, L, zero_idx=zero_idx, ridge_lam=ridge_lam)
-            H_demix = extract_sources(X, W_demix, zero_idx=zero_idx)
+            removal_scores = removal_ev_demix.max(dim=1).values
+            subset_total_evs = torch.stack([model['ev_est_total'] for model in subset_models])
+            can_replace = removal_scores[:-1] <= marginal_thresh
+            replacement_scores = subset_total_evs[:-1].masked_fill(~can_replace, -torch.inf)
+            remove_pos = replacement_scores.argmax().item()
 
-            # solve for new W_mix
-            demix_W_mix = solve_mixing(X, H_demix, L, zero_idx=zero_idx, ridge_lam=ridge_lam)
-
-            # compute marginal ev
-            X_hat = reconstruct(H_candidate, W_candidate, zero_idx=zero_idx)
-            X_hat_demix = reconstruct(H_demix, W_candidate, zero_idx=zero_idx)
-            new_ev = channel_explained_variance(X_hat)
-            new_ev_demix = channel_explained_variance(X_hat_demix)
-
-            delta_ev = new_ev - prev_ev
-            delta_ev_demix = new_ev_demix - prev_ev_demix
-            marginal_ev[idx,:] = delta_ev
-            marginal_ev_demix[idx,:] = delta_ev_demix
-            iter_ev.append(new_ev)
-            iter_ev_demix.append(new_ev_demix)
-
-            if torch.any(delta_ev_demix > ev_thresh):
-                keep[idx] = True
-                prev_ev = new_ev
-                prev_ev_demix = new_ev_demix
-                H_current = H_candidate
-                W_current = W_candidate
-                best_demix_W_mix = demix_W_mix
-                best_W_demix = W_demix
-                best_H_demix = H_demix
-
-                print('    Kept kernel {}. Average EV: {:.3f}. Elapsed Time: {:.1f} s'.format(idx, new_ev_demix.mean(), time.perf_counter()-start))
+            # replace an existing kernel with the new one
+            if replacement_scores[remove_pos] > subset_total_evs[-1]:
+                removed_idx = candidate_indices[remove_pos]
+                current = subset_models[remove_pos]
+            # add the new kernel to the set
+            elif removal_scores[-1] > marginal_thresh and expanded['ev_est_total'] > current['ev_est_total']:
+                removed_idx = None
+                current = expanded
             else:
-                print('    Discarded kernel {}. Average EV: {:.3f}. Elapsed Time: {:.1f} s'.format(idx, new_ev_demix.mean(), time.perf_counter()-start))
+                removed_idx = idx
+            del subset_models
 
-        iter_ev = torch.stack(iter_ev)
-        iter_ev_demix = torch.stack(iter_ev_demix)
+            removal_details.append({'candidate_idx': idx, 'kernel_indices': np.asarray(candidate_indices),
+                                    'removed_idx': removed_idx,
+                                    # 'ev_all': expanded['ev'].cpu().numpy(),
+                                    # 'ev_all_total': expanded['ev_total'].cpu().numpy(),
+                                    'ev_all_demix': expanded['ev_est'].cpu().numpy(),
+                                    'ev_all_demix_total': expanded['ev_est_total'].cpu().numpy(),
+                                    'subset_ev_est_total': subset_total_evs.cpu().numpy(),
+                                    # 'removal_ev': removal_ev.cpu().numpy(),
+                                    'removal_ev_demix': removal_ev_demix.cpu().numpy()})
+            current_indices = [k for k in candidate_indices if k != removed_idx]
+            # iter_ev.append(current['ev'])
+            iter_ev_demix.append(current['ev_est'])
 
-        print('  Kept {} kernels. Reconstruction EV: {:.3f}'.format(keep.sum(), prev_ev_demix.mean()))
+            if removed_idx == idx:
+                action = 'Discarded kernel {}'.format(idx)
+                print_ev = expanded['ev_est_total']
+            elif removed_idx is not None:
+                action = 'Replaced kernel {} with {}'.format(removed_idx, idx)
+                print_ev = current['ev_est_total']
+            else:
+                action = 'Kept kernel {}'.format(idx)
+                print_ev = current['ev_est_total']
+
+            print('    {}. Overall EV: {:.3f}. Elapsed Time: {:.1f} s'.format(action, print_ev, time.perf_counter()-start))
+
+        # determine if any kernels need to be additionally pruned
+        prune_reference_ev = current['ev_est']
+        prune_details = []
+
+        while len(current_indices) > 1:
+            subsets = [current_indices[:pos] + current_indices[pos+1:] for pos in range(len(current_indices))]
+            subset_models = [fit_kernel_set(subset) for subset in subsets]
+
+            subset_ev = torch.stack([model['ev_est'] for model in subset_models])
+            step_loss = current['ev_est'] - subset_ev
+            total_loss = prune_reference_ev - subset_ev
+            can_prune = (step_loss <= marginal_thresh).all(dim=1) & (total_loss <= marginal_thresh).all(dim=1)
+            if not torch.any(can_prune):
+                break
+
+            subset_total_ev = torch.stack([model['ev_est_total'] for model in subset_models])
+            prune_scores = subset_total_ev.masked_fill(~can_prune, -torch.inf)
+            remove_pos = prune_scores.argmax().item()
+            removed_idx = current_indices[remove_pos]
+            current = subset_models[remove_pos]
+            current_indices = subsets[remove_pos]
+            prune_details.append({'removed_idx': removed_idx, 'ev_est': current['ev_est'].cpu().numpy(),
+                                  'ev_est_total': current['ev_est_total'].item(),
+                                  'step_loss': step_loss[remove_pos].cpu().numpy(),
+                                  'total_loss': total_loss[remove_pos].cpu().numpy()})
+            print('    Pruned kernel {}. Overall EV: {:.3f}'.format(removed_idx, current['ev_est_total']))
+
+        keep = torch.zeros(K, dtype=torch.bool, device=X.device)
+        keep[current_indices] = True
+        print('  Kept {} kernels. Reconstruction EV: {:.3f}'.format(keep.sum(), current['ev_est_total']))
+
+        # rescale W_mix and W_demix so H has unit variance
+        H = current['H_est']
+        H_mean = H.nanmean(dim=1, keepdim=True)
+        H_std = (H - H_mean).square().nanmean(dim=1, keepdim=True).sqrt()
+        scale = torch.where(H_std.isfinite() & (H_std > 0), H_std, 1.0)
+        current['W_mix'] = current['W_mix'] * scale.unsqueeze(-1)
+        current['W_demix_est'] = current['W_demix_est'] / scale.unsqueeze(-1)
+        current['H_est'] = current['H_est'] / scale
+        # current['H_lsq'] = current['H_lsq'] / scale
+
+        ev_details = calc_ev(X, current['H_est'], current['W_mix'], zero_idx=zero_idx)
 
         return (keep.cpu().numpy(),
-                {'W_mix_orig': W_current.cpu().numpy(), 'H_lsq': H_current.cpu().numpy(), 'ev': prev_ev.cpu().numpy(),
-                 'W_mix_est': best_demix_W_mix.cpu().numpy(), 'W_demix_est': best_W_demix.cpu().numpy(),
-                 'H_est': best_H_demix.cpu().numpy(), 'ev_est': prev_ev_demix.cpu().numpy()},
-                {'individual_ev': individual_ev.cpu().numpy(), 'marginal_ev': marginal_ev.cpu().numpy(),
-                 'iter_ev': iter_ev.cpu().numpy(), 'individual_H': individual_H.cpu().numpy(),
-                 'individual_ev_demix': individual_ev_demix.cpu().numpy(), 'marginal_ev_demix': marginal_ev_demix.cpu().numpy(),
-                 'iter_ev_demix': iter_ev_demix.cpu().numpy()})
+                {key: value.cpu().numpy() for key, value in current.items()},
+                {'individual_ev_demix': individual_ev_demix.cpu().numpy(),
+                 'marginal_ev_demix': marginal_ev_demix.cpu().numpy(), 'iter_ev_demix': torch.stack(iter_ev_demix).cpu().numpy(),
+                 'kept_indices': np.asarray(current_indices), 'removal_details': removal_details,
+                 'prune_details': prune_details, 'ev_details': ev_details})
+                # 'individual_ev': individual_ev.cpu().numpy(), 'marginal_ev': marginal_ev.cpu().numpy(),
+                #  'iter_ev': torch.stack(iter_ev).cpu().numpy(),
 
 
-def calc_ev(X: torch.Tensor, H: torch.Tensor, W_mix: torch.Tensor):
+def calc_ev(X: torch.Tensor, H: torch.Tensor, W_mix: torch.Tensor, score_mask=None, zero_idx=None):
+    """Score full, isolated, and component-removed reconstructions on the same samples."""
 
     K, R, _ = W_mix.shape
 
     X_mean = X.nanmean(dim=1, keepdim=True)
     data_var = (X - X_mean)**2
 
-    X_hat_components = reconstruct(H, W_mix, full=False)
+    X_hat_components = reconstruct(H, W_mix, full=False, zero_idx=zero_idx)
     X_hat = X_hat_components.sum(dim=0)
 
     valid = torch.all(data_var.isfinite(), dim=0) & torch.all(X_hat.isfinite(), dim=0)
 
-    data_var_region = data_var[:,valid].sum(dim=1)
+    if score_mask is None:
+        score_mask = valid
+    else:
+        score_mask = valid & torch.as_tensor(score_mask, dtype=torch.bool, device=X.device)
+
+    data_var_region = data_var[:,score_mask].sum(dim=1)
     data_var_full = data_var_region.sum()
 
     ev_component = torch.zeros(K)
     ev_component_region = torch.zeros((K, R))
-    ev_total = 1 - torch.sum((X[:,valid] - X_hat[:,valid])**2) / data_var_full
-    ev_region = 1 - torch.sum((X[:,valid] - X_hat[:,valid])**2, dim=1) / data_var_region
+    ev_component_marg = torch.zeros(K, dtype=X.dtype, device=X.device)
+    ev_component_region_marg = torch.zeros((K, R), dtype=X.dtype, device=X.device)
+    ev_total = 1 - torch.sum((X[:,score_mask] - X_hat[:,score_mask])**2) / data_var_full
+    ev_region = 1 - torch.sum((X[:,score_mask] - X_hat[:,score_mask])**2, dim=1) / data_var_region
 
     for i in range(K):
 
         Xhat_i = X_hat_components[i,:,:]
+        Xhat_marg_i = X_hat - Xhat_i
 
-        ev_component[i] = 1 - torch.sum((X[:,valid] - Xhat_i[:,valid])**2) / data_var_full
-        ev_component_region[i,:] =  1 - torch.sum((X[:,valid] - Xhat_i[:,valid])**2, dim=1) / data_var_region
+        ev_component[i] = 1 - torch.sum((X[:,score_mask] - Xhat_i[:,score_mask])**2) / data_var_full
+        ev_component_region[i,:] =  1 - torch.sum((X[:,score_mask] - Xhat_i[:,score_mask])**2, dim=1) / data_var_region
+        residual_marg = (X[:,score_mask] - Xhat_marg_i[:,score_mask])**2
+        ev_component_marg[i] = ev_total - (1 - residual_marg.sum() / data_var_full)
+        ev_component_region_marg[i,:] = ev_region - (1 - residual_marg.sum(dim=1) / data_var_region)
 
-    return {'ev_total': ev_total.cpu().numpy(), 'ev_component': ev_component.cpu().numpy(), 'ev_region': ev_region.cpu().numpy(), 'ev_component_region': ev_component_region.cpu().numpy()}
+    return {'ev_total': ev_total.cpu().numpy(), 'ev_component': ev_component.cpu().numpy(),
+            'ev_region': ev_region.cpu().numpy(), 'ev_component_region': ev_component_region.cpu().numpy(),
+            'ev_component_marg': ev_component_marg.cpu().numpy(),
+            'ev_component_region_marg': ev_component_region_marg.cpu().numpy()}
 
 
-def solve_conv_autoencoder(X: ArrayLike, W_mix: ArrayLike, zero_idx=None, ev_thresh=0.005,
-                           order=None, max_iter=50, error_tol=1e-4, eval_iter=3,
-                           ridge_lam=0.1, update_alpha=0.5, atol=1e-4, btol=1e-4, verbose=False):
-    """
-    Solve the convolutional autoencoder using alternating least squares
+# def solve_conv_autoencoder(X: ArrayLike, W_mix: ArrayLike, zero_idx=None, ev_thresh=0.005,
+#                            order=None, max_iter=50, error_tol=1e-4, eval_iter=3,
+#                            ridge_lam=0.1, update_alpha=0.5, atol=1e-6, btol=1e-6, verbose=False):
+#     """
+#     Solve the convolutional autoencoder using alternating least squares
 
-    The auto-encoder process is X (*) W_demix = H, H (*) W_mix = X_hat, where (*) is convolution and H are sources of shape (K,T)
+#     The auto-encoder process is X (*) W_demix = H, H (*) W_mix = X_hat, where (*) is convolution and H are sources of shape (K,T)
 
-    Parameters
-    ----------
-    X : (R,T) ArrayLike
-        Observed signals.
-    W_mix : (K,R,L) ArrayLike
-        Candidate mixing kernels.
-    ev_thresh : float, optional
-        Minimum marginal explained variance required for a kernel to be accepted
-    order : ArrayLike, optional
-        The order with which to sequentially add the kernels
-    max_iter : int, optional
-        Maximum number of ALS iterations.
-    atol, btol : float, optional
-        LSMR convergence tolerances.
-    ridge_lam : float, optional
-        Ridge penalty for solving W_demix and W_mix
-    update_alpha : float, optional
-        The update fraction to W at each iteration. 1 means completely replace the prior W
+#     Parameters
+#     ----------
+#     X : (R,T) ArrayLike
+#         Observed signals.
+#     W_mix : (K,R,L) ArrayLike
+#         Candidate mixing kernels.
+#     ev_thresh : float, optional
+#         Minimum marginal explained variance required for a kernel to be accepted
+#     order : ArrayLike, optional
+#         The order with which to sequentially add the kernels
+#     max_iter : int, optional
+#         Maximum number of ALS iterations.
+#     atol, btol : float, optional
+#         LSMR convergence tolerances.
+#     ridge_lam : float, optional
+#         Ridge penalty for solving W_demix and W_mix
+#     update_alpha : float, optional
+#         The update fraction to W at each iteration. 1 means completely replace the prior W
 
-    Returns
-    -------
-    Model: dict containing 'W_mix': (K,R,L) torch.Tensor, 'W_demix': (K,R,L) torch.Tensor
-        The best-fit model parameters
-    Results: dict containing 'H': (K,T) torch.Tensor, 'X_hat': (R,T) torch.Tensor, and explained variances
-    """
+#     Returns
+#     -------
+#     Model: dict containing 'W_mix': (K,R,L) torch.Tensor, 'W_demix': (K,R,L) torch.Tensor
+#         The best-fit model parameters
+#     Results: dict containing 'H': (K,T) torch.Tensor, 'X_hat': (R,T) torch.Tensor, and explained variances
+#     """
 
-    K, R, L = W_mix.shape
+#     K, R, L = W_mix.shape
 
-    with torch.no_grad():
+#     with torch.no_grad():
 
-        X = to_tensor(X)
-        W_mix = to_tensor(W_mix)
+#         X = to_tensor(X)
+#         W_mix = to_tensor(W_mix)
 
-        # First find unique kernels
-        keep, results, details = find_unique_kernels(X, W_mix, zero_idx=zero_idx, ev_thresh=ev_thresh,
-                                                     order=order, atol=atol, btol=btol, ridge_lam=ridge_lam, verbose=verbose)
+#         # First find unique kernels
+#         keep, results, details = find_unique_kernels(X, W_mix, zero_idx=zero_idx, ev_thresh=ev_thresh,
+#                                                      order=order, atol=atol, btol=btol, ridge_lam=ridge_lam, verbose=verbose)
 
-        # start with the best-fit W_mix and W_demix from the method to find unique kernels
-        best_W_mix = (1-update_alpha)*results['W_mix_orig'] + update_alpha*results['W_mix_est']
-        best_W_demix = results['W_demix_est']
-        best_H = results['H_est']
+#         # start with the best-fit W_mix and W_demix from the method to find unique kernels
+#         best_W_mix = (1-update_alpha)*results['W_mix_orig'] + update_alpha*results['W_mix_est']
+#         best_W_demix = results['W_demix_est']
+#         best_H = results['H_est']
 
-        ev_details = calc_ev(X, best_H, best_W_mix)
-        best_ev = ev_details['ev_total']
+#         ev_details = calc_ev(X, best_H, best_W_mix)
+#         best_ev = ev_details['ev_total']
 
-        iter_W_mix = best_W_mix
-        iter_W_demix = best_W_demix
-        iter_H = best_H
-        prev_ev = best_ev
+#         iter_W_mix = best_W_mix
+#         iter_W_demix = best_W_demix
+#         iter_H = best_H
+#         prev_ev = best_ev
 
-        n_converged = 0
+#         n_converged = 0
 
-        print('Finding best-fit demixing and mixing kernels...')
-        start = time.perf_counter()
+#         print('Finding best-fit demixing and mixing kernels...')
+#         start = time.perf_counter()
 
-        for i in range(max_iter):
-            # find the best-fit H from W_demix
-            iter_H, _ = solve_loadings(X, iter_W_mix, H0=iter_H, zero_idx=zero_idx, atol=atol, btol=btol, verbose=verbose)
+#         for i in range(max_iter):
+#             # find the best-fit H from W_demix
+#             iter_H, _ = solve_loadings(X, iter_W_mix, H0=iter_H, zero_idx=zero_idx, atol=atol, btol=btol, ridge_lam=ridge_lam, verbose=verbose)
 
-            # use the new best-fit H to find the best-fit W_demix
-            new_W_demix = solve_demixing(X, iter_H, L, zero_idx=zero_idx, ridge_lam=ridge_lam)
+#             # use the new best-fit H to find the best-fit W_demix
+#             new_W_demix = solve_demixing(X, iter_H, L, zero_idx=zero_idx, ridge_lam=ridge_lam)
 
-            # update the prior W_demix
-            iter_W_demix = (1-update_alpha)*iter_W_demix + update_alpha*new_W_demix
+#             # update the prior W_demix
+#             iter_W_demix = (1-update_alpha)*iter_W_demix + update_alpha*new_W_demix
 
-            # use the new W_demix to extract sources
-            iter_H = extract_sources(X, iter_W_demix, zero_idx=zero_idx)
+#             # use the new W_demix to extract sources
+#             iter_H = extract_sources(X, iter_W_demix, zero_idx=zero_idx)
 
-            # use these extracted sources to find the best-fit W_mix
-            new_W_mix = solve_mixing(X, iter_H, L, zero_idx=zero_idx, ridge_lam=ridge_lam)
+#             # use these extracted sources to find the best-fit W_mix
+#             new_W_mix = solve_mixing(X, iter_H, L, zero_idx=zero_idx, ridge_lam=ridge_lam)
 
-            # update the prior W_mix
-            iter_W_mix = (1-update_alpha)*iter_W_mix + update_alpha*new_W_mix
+#             # update the prior W_mix
+#             iter_W_mix = (1-update_alpha)*iter_W_mix + update_alpha*new_W_mix
 
-            # calculate explained variance
-            iter_ev_details = calc_ev(X, iter_H, iter_W_mix)
-            iter_ev = iter_ev_details['ev_total']
+#             # calculate explained variance
+#             iter_ev_details = calc_ev(X, iter_H, iter_W_mix)
+#             iter_ev = iter_ev_details['ev_total']
 
-            if abs(iter_ev - prev_ev) < error_tol:
-                n_converged += 1
-            else:
-                n_converged = 0
+#             if abs(iter_ev - prev_ev) < error_tol:
+#                 n_converged += 1
+#             else:
+#                 n_converged = 0
 
-            prev_ev = iter_ev
-            if iter_ev > best_ev:
-                best_W_mix = iter_W_mix
-                best_W_demix = iter_W_demix
-                best_H = iter_H
-                best_ev = iter_ev
+#             prev_ev = iter_ev
+#             if iter_ev > best_ev:
+#                 best_W_mix = iter_W_mix
+#                 best_W_demix = iter_W_demix
+#                 best_H = iter_H
+#                 best_ev = iter_ev
 
-                print('  Found improved kernels at iter {}. Reconstruction EV: {:.4f}. Elapsed Time: {:.1f} s'.format(i, best_ev, time.perf_counter()-start))
+#                 print('  Found improved kernels at iter {}. Reconstruction EV: {:.4f}. Elapsed Time: {:.1f} s'.format(i, best_ev, time.perf_counter()-start))
 
-            if n_converged >= eval_iter:
-                break
+#             if n_converged >= eval_iter:
+#                 break
 
-        X_hat_components = reconstruct(best_H, best_W_mix, zero_idx=zero_idx, full=False)
-        X_hat = X_hat_components.sum(dim=0)
-        ev_details = calc_ev(X, best_H, best_W_mix)
+#         X_hat_components = reconstruct(best_H, best_W_mix, zero_idx=zero_idx, full=False)
+#         X_hat = X_hat_components.sum(dim=0)
+#         ev_details = calc_ev(X, best_H, best_W_mix)
 
-        print('  Completed in {} iterations. Reconstruction EV: {:.3f}. Elapsed Time: {:.1f} s'.format(i, ev_details['ev_total'], time.perf_counter()-start))
+#         print('  Completed in {} iterations. Reconstruction EV: {:.3f}. Elapsed Time: {:.1f} s'.format(i, ev_details['ev_total'], time.perf_counter()-start))
 
-    return ({'W_mix': best_W_mix, 'W_demix': best_W_demix, 'H': best_H},
-            {'X_hat': X_hat.cpu().numpy(), 'X_hat_components': X_hat_components.cpu().numpy(), 'ev_details': ev_details, 'keep': keep.cpu().numpy()})
+#     return ({'W_mix': best_W_mix, 'W_demix': best_W_demix, 'H': best_H},
+#             {'X_hat': X_hat.cpu().numpy(), 'X_hat_components': X_hat_components.cpu().numpy(), 'ev_details': ev_details, 'keep': keep.cpu().numpy()})
 
 
 def calc_h_corr(H: torch.Tensor):
@@ -878,7 +984,7 @@ def torch_lsmr(A: Callable[torch.Tensor, torch.Tensor], AT: Callable[torch.Tenso
 
             # Update h, h_hat, x
 
-            h_bar = h - (theta_bar * rho / (rho_old * rho_bar)) * h_bar
+            h_bar = h - (theta_bar * rho / (rho_old * rho_bar_old)) * h_bar
             x = x + (zeta / (rho * rho_bar)) * h_bar
             h = v - (theta_new / rho) * h
 
@@ -1948,6 +2054,7 @@ class ConvAutoencoder(nn.Module):
         """Return a zero-filled signal and a Boolean mask of observed samples."""
         observed_mask = torch.isfinite(X)
         X_filled = torch.where(observed_mask, X, torch.zeros_like(X))
+
         return X_filled, observed_mask
 
     def _pad_signal(self, signal: torch.Tensor, operation) -> torch.Tensor:
@@ -2006,26 +2113,63 @@ class ConvAutoencoder(nn.Module):
             x_hat = self.reconstruct(sources)
         return sources, x_hat
 
-    def reconstruction_loss(self, X_hat: torch.Tensor, X: torch.Tensor, observed_mask: Optional[torch.Tensor] = None) -> torch.Tensor:
+    def reconstruction_loss(self, X_hat: torch.Tensor, X: torch.Tensor, score_mask: Optional[torch.Tensor] = None) -> torch.Tensor:
         """Mean squared reconstruction error over observed samples only."""
-        if observed_mask is None:
+        if score_mask is None:
             return F.mse_loss(X_hat, X)
 
-        mask = observed_mask.to(dtype=X_hat.dtype)
+        mask = score_mask.to(dtype=X_hat.dtype)
         sq_err = (X_hat - X) ** 2
         return torch.sum(sq_err * mask) / torch.clamp(torch.sum(mask), min=1.0)
 
-    def ica_loss(self, H) -> torch.Tensor:
+    def rescale_H(self, H: ArrayLike, score_mask=None) -> Tuple[torch.Tensor, torch.Tensor]:
         """
-        Log cosh independent components loss
+        Return H divided by each source's population standard deviation and
+        the divisors, shaped (n_kernels, 1). Statistics use finite scored samples.
+        Constant or unobserved sources use a divisor of one. Values outside the
+        score mask are scaled using the same divisors.
         """
-        # return -torch.log(torch.cosh(H)).mean(dim=1).sum()
-        return -torch.log(torch.cosh(H)).mean(dim=1).mean()
+        H = self._as_tensor(H)
+        observed = H.isfinite()
+        valid = observed
+        if score_mask is not None:
+            time_mask = torch.as_tensor(score_mask, dtype=torch.bool, device=H.device)
+            time_mask = time_mask.reshape(-1,H.shape[1]).any(dim=0)
+            valid = valid & time_mask
+        values = torch.where(observed, H, 0.0)
+        count = valid.sum(dim=1, keepdim=True).clamp(min=1)
+        mean = torch.where(valid, values, 0.0).sum(dim=1, keepdim=True)/count
+        centered = torch.where(valid, values-mean, 0.0)
+        variance = centered.square().sum(dim=1, keepdim=True)/count
+        scale = torch.where(variance > 0, variance, 1.0).sqrt()
+        return torch.where(observed, values/scale, H), scale
+
+    def ica_loss(self, H, score_mask: Optional[torch.Tensor] = None) -> torch.Tensor:
+        """
+        Log cosh independent components loss on centered, unit-variance sources.
+        log(cosh(x)) = |x| + log(1+e^{-2|x|}) - log(2)
+        """
+
+        H, _ = self.rescale_H(H, score_mask=score_mask)
+        valid = H.isfinite()
+        if score_mask is not None:
+            time_mask = torch.as_tensor(score_mask, dtype=torch.bool, device=H.device)
+            time_mask = time_mask.reshape(-1,H.shape[1]).any(dim=0)
+            valid = valid & time_mask
+        count = valid.sum(dim=1, keepdim=True).clamp(min=1)
+        values = torch.where(valid, H, 0.0)
+        mean = values.sum(dim=1, keepdim=True)/count
+        centered = torch.where(valid, values-mean, 0.0)
+
+        # use a numerically stable version of log cosh
+        a = centered.abs()
+        log_cosh = a + F.softplus(-2 * a) - math.log(2.0)
+        return -(log_cosh*valid).sum()/valid.sum().clamp(min=1)
 
     def w_alpha_loss(self) -> torch.Tensor:
         """ L1 penalty on W_alpha """
 
-        return torch.sqrt(self.W_alpha**2).sum()
+        return self.W_alpha.abs().sum()
 
     def w_loss(self) -> torch.Tensor:
         """ Grouped L1/L2 penalty on both W_demix and W_mix pairs to keep W values down and shrink unused kernel samples."""
@@ -2038,7 +2182,7 @@ class ConvAutoencoder(nn.Module):
         """L2 loss of first temporal derivative of each mixing template."""
         return torch.sum((self.W_mix[..., 1:] - self.W_mix[..., :-1])**2)
 
-    def reconstruction_similarity_loss(self, X_recon: torch.Tensor, observed_mask: Optional[torch.Tensor] = None) -> torch.Tensor:
+    def reconstruction_similarity_loss(self, X_recon: torch.Tensor, score_mask: Optional[torch.Tensor] = None) -> torch.Tensor:
         """
         Average squared off-diagonal cosine similarity between kernel reconstructions.
 
@@ -2050,26 +2194,27 @@ class ConvAutoencoder(nn.Module):
 
         X_flat = X_recon.reshape(X_recon.shape[0], -1)
 
-        if observed_mask is not None:
-            flat_mask = observed_mask.reshape(-1)
+        if score_mask is not None:
+            flat_mask = score_mask.reshape(-1)
             if not torch.any(flat_mask):
                 return torch.zeros((), dtype=X_recon.dtype, device=X_recon.device)
+
             X_flat = X_flat[:, flat_mask]
 
         X_norm = X_flat / torch.clamp(torch.linalg.norm(X_flat, dim=1, keepdim=True), min=self.eps)
         cosine = X_norm @ X_norm.T
         return torch.sum(torch.triu(cosine**2, diagonal=1))  #, cosine.detach().cpu().numpy()
 
-    def compute_losses(self, H: torch.Tensor, X_recon: torch.Tensor, X: torch.Tensor, observed_mask: Optional[torch.Tensor] = None) -> Tuple[torch.Tensor, Dict[str, torch.Tensor]]:
+    def compute_losses(self, H: torch.Tensor, X_recon: torch.Tensor, X: torch.Tensor, score_mask: Optional[torch.Tensor] = None) -> Tuple[torch.Tensor, Dict[str, torch.Tensor]]:
         """Compute total objective and each named component."""
 
         X_hat = X_recon.sum(dim=0)
-        rec_loss = self.reconstruction_loss(X_hat, X, observed_mask=observed_mask)
-        ica_loss = self.ica_loss(H)
+        rec_loss = self.reconstruction_loss(X_hat, X, score_mask=score_mask)
+        ica_loss = self.ica_loss(H, score_mask=score_mask)
         w_loss = self.w_loss()
         w_alpha_loss = self.w_alpha_loss()
         smooth_loss = self.smoothness_loss()
-        recon_sim_loss = self.reconstruction_similarity_loss(X_recon, observed_mask=observed_mask)
+        recon_sim_loss = self.reconstruction_similarity_loss(X_recon, score_mask=score_mask)
 
         total = (
             rec_loss
@@ -2089,22 +2234,30 @@ class ConvAutoencoder(nn.Module):
             "w_smooth": smooth_loss
         }
 
-    def calc_ev(self, X: ArrayLike):
+    def calc_ev(self, X: ArrayLike, score_mask=None):
+        """Score reconstructions on selected observed samples, using surrounding input as context."""
         with torch.no_grad():
             X = self._as_tensor(X)
             X_filled, observed_mask = self._fill_missing(X)
+
+            if score_mask is None:
+                score_mask = observed_mask
+            else:
+                score_mask = observed_mask & torch.as_tensor(score_mask, dtype=torch.bool, device=X.device)
+
+            score_mask = score_mask.to(dtype=X.dtype)
+
             _, X_recon = self.extract_and_reconstruct(X)
 
-            mask = observed_mask.to(dtype=X.dtype)
-            X_mean = X.nanmean(dim=1, keepdim=True)
+            X_mean = (X_filled*score_mask).sum(dim=1, keepdim=True)/torch.clamp(score_mask.sum(dim=1, keepdim=True), min=1)
             data_var = (X_filled - X_mean)**2
 
             X_hat = X_recon.sum(dim=0)
 
-            data_var_region = torch.sum(data_var * mask, dim=1)
+            data_var_region = torch.sum(data_var * score_mask, dim=1)
             data_var_full = data_var_region.sum()
 
-            sq_err = (X_filled - X_hat)**2 * mask
+            sq_err = (X_filled - X_hat)**2 * score_mask
 
             ev_total = 1 - sq_err.sum() / data_var_full
             ev_region = 1 - sq_err.sum(dim=1) / data_var_region
@@ -2119,8 +2272,8 @@ class ConvAutoencoder(nn.Module):
                 X_hat_i = X_recon[i,:,:]
                 X_hat_marg_i = X_hat - X_hat_i
 
-                sq_err_i = (X_filled - X_hat_i)**2 * mask
-                sq_err_marg_i = (X_filled - X_hat_marg_i)**2 * mask
+                sq_err_i = (X_filled - X_hat_i)**2 * score_mask
+                sq_err_marg_i = (X_filled - X_hat_marg_i)**2 * score_mask
 
                 ev_component[i] = 1 - sq_err_i.sum() / data_var_full
                 ev_component_region[i,:] = 1 - sq_err_i.sum(dim=1) / data_var_region
@@ -2169,150 +2322,154 @@ class ConvAutoencoder(nn.Module):
         return float(torch.sum(x * y) / torch.clamp(torch.sum(x**2), min=self.eps))
 
 
-    def find_unique_kernels(self, X: torch.Tensor, ev_thresh=0.005, order=None, recalc_W_demix=True):
-        """
-        Identify redundant mixing kernels using marginal explained variance.
+    # def find_unique_kernels(self, X: torch.Tensor, ev_thresh=0.005, order=None, recalc_W_demix=True):
+    #     """
+    #     Identify redundant mixing kernels using marginal explained variance.
 
-        A candidate kernel is rejected if its marginal explained variance is below ev_thresh
+    #     A candidate kernel is rejected if its marginal explained variance is below ev_thresh
 
-        Kernels are initially ordered by their explained variance when fit individually to the full data.
+    #     Kernels are initially ordered by their explained variance when fit individually to the full data.
 
-        Parameters
-        ----------
-        X : (R,T) torch.Tensor
-            Observed signals.
-        ev_thresh : float, optional
-            Minimum marginal explained variance required for a kernel to be accepted
-        order : ArrayLike, optional
-            The order with which to sequentially add the kernels
+    #     Parameters
+    #     ----------
+    #     X : (R,T) torch.Tensor
+    #         Observed signals.
+    #     ev_thresh : float, optional
+    #         Minimum marginal explained variance required for a kernel to be accepted
+    #     order : ArrayLike, optional
+    #         The order with which to sequentially add the kernels
 
-        Returns
-        -------
-        keep : (K,) torch.Tensor
-            Boolean mask indicating retained kernels.
-        results: dict containing the reduced 'W_mix', 'W_demix', and 'W_alpha'
-        details: dict containing explained variance details
-        """
+    #     Returns
+    #     -------
+    #     keep : (K,) torch.Tensor
+    #         Boolean mask indicating retained kernels.
+    #     results: dict containing the reduced 'W_mix', 'W_demix', and 'W_alpha'
+    #     details: dict containing explained variance details
+    #     """
 
-        print('Finding unique kernels...')
+    #     print('Finding unique kernels...')
 
-        # Fit each kernel independently and optionally rank by individual EV
-        X = self._as_tensor(X)
+    #     # Fit each kernel independently and optionally rank by individual EV
+    #     X = self._as_tensor(X)
 
-        start = time.perf_counter()
+    #     start = time.perf_counter()
 
-        individual_ev = np.empty((self.n_kernels, self.n_regions))
+    #     individual_ev = np.empty((self.n_kernels, self.n_regions))
 
-        orig_W_mix = self.W_mix.detach().clone()
-        orig_W_demix = self.W_demix.detach().clone()
-        orig_n_kernels = self.n_kernels
+    #     orig_W_mix = self.W_mix.detach().clone()
+    #     orig_W_demix = self.W_demix.detach().clone()
+    #     orig_n_kernels = self.n_kernels
 
-        ind_W_mix = []
-        ind_W_demix = []
-        ind_W_alpha = []
-        ind_ev_details = []
+    #     ind_W_mix = []
+    #     ind_W_demix = []
+    #     ind_W_alpha = []
+    #     ind_ev_details = []
 
-        self.n_kernels = 1
+    #     self.n_kernels = 1
 
-        for k in range(orig_n_kernels):
+    #     for k in range(orig_n_kernels):
 
-            W_mix_k = orig_W_mix[k:k+1,:,:].detach().clone()
-            if recalc_W_demix:
-                H_k, stats = solve_loadings(X, W_mix_k, zero_idx=self.zero_idx)
-                W_demix_k = solve_demixing(X, H_k, self.kernel_length, zero_idx=self.zero_idx)
-            else:
-                W_demix_k = orig_W_demix[k:k+1,:,:].detach().clone()
+    #         W_mix_k = orig_W_mix[k:k+1,:,:].detach().clone()
+    #         if recalc_W_demix:
+    #             H_k, stats = solve_loadings(X, W_mix_k, zero_idx=self.zero_idx)
+    #             W_demix_k = solve_demixing(X, H_k, self.kernel_length, zero_idx=self.zero_idx)
+    #         else:
+    #             W_demix_k = orig_W_demix[k:k+1,:,:].detach().clone()
 
-            self.W_mix = nn.Parameter(W_mix_k)
-            self.W_demix = nn.Parameter(W_demix_k)
-            self.W_alpha = nn.Parameter(torch.ones(self.n_kernels, dtype=self.dtype, device=self.device))
+    #         self.W_mix = nn.Parameter(W_mix_k)
+    #         self.W_demix = nn.Parameter(W_demix_k)
+    #         self.W_alpha = nn.Parameter(torch.ones(self.n_kernels, dtype=self.dtype, device=self.device))
 
-            _ = self.fit(X, fix_w_mix=True)
-            _ = self.fit(X, fix_w_demix=True)
+    #         _ = self.fit(X, fix_w_mix=True)
+    #         _ = self.fit(X, fix_w_demix=True)
 
-            ind_W_mix.append(self.W_mix.detach().clone())
-            ind_W_demix.append(self.W_demix.detach().clone())
-            ind_W_alpha.append(self.W_alpha.detach().clone())
+    #         ind_W_mix.append(self.W_mix.detach().clone())
+    #         ind_W_demix.append(self.W_demix.detach().clone())
+    #         ind_W_alpha.append(self.W_alpha.detach().clone())
 
-            ind_ev = self.calc_ev(X)
+    #         ind_ev = self.calc_ev(X)
 
-            ind_ev_details.append(ind_ev)
-            individual_ev[k,:] = ind_ev['ev_region']
+    #         ind_ev_details.append(ind_ev)
+    #         individual_ev[k,:] = ind_ev['ev_region']
 
-        print('  Fit individual kernels in {:.1f} s'.format(time.perf_counter()-start))
+    #     print('  Fit individual kernels in {:.1f} s'.format(time.perf_counter()-start))
 
-        if order is None:
-            order = sort_kernels_by_region_ev(individual_ev)
+    #     if order is None:
+    #         order = sort_kernels_by_region_ev(individual_ev)
 
-        # Sequentially add kernels and check for exclusion criteria
+    #     # Sequentially add kernels and check for exclusion criteria
 
-        keep = torch.zeros(orig_n_kernels, dtype=torch.bool, device=self.device)
-        marginal_ev = np.empty((orig_n_kernels, self.n_regions))
+    #     keep = torch.zeros(orig_n_kernels, dtype=torch.bool, device=self.device)
+    #     marginal_ev = np.empty((orig_n_kernels, self.n_regions))
 
-        # Always accept the first kernel
-        idx = order[0]
-        keep[idx] = True
-        prev_ev = individual_ev[idx,:]
-        marginal_ev[idx,:] = prev_ev
-        iter_ev = [prev_ev]
-        iter_ev_details = [ind_ev_details[idx]]
+    #     # Always accept the first kernel
+    #     idx = order[0]
+    #     keep[idx] = True
+    #     prev_ev = individual_ev[idx,:]
+    #     marginal_ev[idx,:] = prev_ev
+    #     iter_ev = [prev_ev]
+    #     iter_ev_details = [ind_ev_details[idx]]
 
-        best_W_mix = ind_W_mix[idx]
-        best_W_demix = ind_W_demix[idx]
-        best_W_alpha = ind_W_alpha[idx]
-        best_ev_details = ind_ev_details[idx]
+    #     best_W_mix = ind_W_mix[idx]
+    #     best_W_demix = ind_W_demix[idx]
+    #     best_W_alpha = ind_W_alpha[idx]
+    #     best_ev_details = ind_ev_details[idx]
 
-        print('  Sequentially adding kernels')
-        print('    Kept kernel {}. Total EV: {:.3f}'.format(idx, ind_ev_details[idx]['ev_total']))
-        start = time.perf_counter()
+    #     print('  Sequentially adding kernels')
+    #     print('    Kept kernel {}. Total EV: {:.3f}'.format(idx, ind_ev_details[idx]['ev_total']))
+    #     start = time.perf_counter()
 
-        for idx in order[1:]:
+    #     for idx in order[1:]:
 
-            # add the next kernel to the candidate set
-            W_mix_candidate = torch.cat([best_W_mix, ind_W_mix[idx]])
-            W_demix_candidate = torch.cat([best_W_demix, ind_W_demix[idx]])
-            W_alpha_candidate = torch.cat([best_W_alpha, ind_W_alpha[idx]])
+    #         # add the next kernel to the candidate set
+    #         W_mix_candidate = torch.cat([best_W_mix, ind_W_mix[idx]])
+    #         W_demix_candidate = torch.cat([best_W_demix, ind_W_demix[idx]])
+    #         W_alpha_candidate = torch.cat([best_W_alpha, ind_W_alpha[idx]])
 
-            self.W_mix = nn.Parameter(W_mix_candidate.detach().clone())
-            self.W_demix = nn.Parameter(W_demix_candidate.detach().clone())
-            self.W_alpha = nn.Parameter(W_alpha_candidate.detach().clone())
-            self.n_kernels = self.W_mix.shape[0]
+    #         self.W_mix = nn.Parameter(W_mix_candidate.detach().clone())
+    #         self.W_demix = nn.Parameter(W_demix_candidate.detach().clone())
+    #         self.W_alpha = nn.Parameter(W_alpha_candidate.detach().clone())
+    #         self.n_kernels = self.W_mix.shape[0]
 
-            _ = self.fit(X, fix_w_mix=True)
-            _ = self.fit(X, fix_w_demix=True)
+    #         _ = self.fit(X, fix_w_mix=True)
+    #         _ = self.fit(X, fix_w_demix=True)
 
-            # compute marginal ev
-            new_ev = self.calc_ev(X)
-            new_ev_tot = new_ev['ev_region']
+    #         # compute marginal ev
+    #         new_ev = self.calc_ev(X)
+    #         new_ev_tot = new_ev['ev_region']
 
-            delta_ev = new_ev_tot - prev_ev
-            marginal_ev[idx,:] = delta_ev
-            iter_ev.append(new_ev_tot)
-            iter_ev_details.append(new_ev)
+    #         delta_ev = new_ev_tot - prev_ev
+    #         marginal_ev[idx,:] = delta_ev
+    #         iter_ev.append(new_ev_tot)
+    #         iter_ev_details.append(new_ev)
 
-            if np.any(delta_ev > ev_thresh):
-                keep[idx] = True
-                prev_ev = new_ev_tot
-                best_W_mix = self.W_mix.detach().clone()
-                best_W_demix = self.W_demix.detach().clone()
-                best_W_alpha = self.W_alpha.detach().clone()
-                best_ev_details = new_ev
+    #         if np.any(delta_ev > ev_thresh):
+    #             keep[idx] = True
+    #             prev_ev = new_ev_tot
+    #             best_W_mix = self.W_mix.detach().clone()
+    #             best_W_demix = self.W_demix.detach().clone()
+    #             best_W_alpha = self.W_alpha.detach().clone()
+    #             best_ev_details = new_ev
 
-                print('    Kept kernel {}. Total EV: {:.3f}. Elapsed Time: {:.1f} s'.format(idx, new_ev['ev_total'], time.perf_counter()-start))
-            else:
-                print('    Discarded kernel {}. Total EV: {:.3f}. Elapsed Time: {:.1f} s'.format(idx, new_ev['ev_total'], time.perf_counter()-start))
+    #             print('    Kept kernel {}. Total EV: {:.3f}. Elapsed Time: {:.1f} s'.format(idx, new_ev['ev_total'], time.perf_counter()-start))
+    #         else:
+    #             print('    Discarded kernel {}. Total EV: {:.3f}. Elapsed Time: {:.1f} s'.format(idx, new_ev['ev_total'], time.perf_counter()-start))
 
-        iter_ev = np.stack(iter_ev)
+    #     iter_ev = np.stack(iter_ev)
 
-        print('  Kept {} kernels. Total EV: {:.3f}'.format(keep.sum(), best_ev_details['ev_total']))
+    #     print('  Kept {} kernels. Total EV: {:.3f}'.format(keep.sum(), best_ev_details['ev_total']))
 
-        return (keep, {'W_mix': best_W_mix, 'W_demix': best_W_demix, 'W_alpha': best_W_alpha, 'ev_details': best_ev_details},
-                {'individual_ev': individual_ev, 'marginal_ev': marginal_ev, 'iter_ev': iter_ev, 'iter_ev_details': iter_ev_details})
+    #     return (keep, {'W_mix': best_W_mix, 'W_demix': best_W_demix, 'W_alpha': best_W_alpha, 'ev_details': best_ev_details},
+    #             {'individual_ev': individual_ev, 'marginal_ev': marginal_ev, 'iter_ev': iter_ev, 'iter_ev_details': iter_ev_details})
 
 
-    def fit(self, X: ArrayLike, fix_w_mix=False, fix_w_demix=False, fix_w_alpha=False) -> List[Dict[str, float]]:
+    def fit(self, X: ArrayLike, fix_w_mix=False, fix_w_demix=False, fix_w_alpha=False, score_mask=None) -> List[Dict[str, float]]:
         """
         Fit W_demix and W_mix to data
+
+        mask selects epoch samples for data losses and EV; it can have shape
+        (n_time,) or X.shape. Finite context outside the mask still enters both
+        convolutions. Selected outputs without complete input support are excluded.
 
         Returns
         -------
@@ -2323,6 +2480,11 @@ class ConvAutoencoder(nn.Module):
         """
         X_filled, observed_mask = self._fill_missing(self._as_tensor(X))
         n_regions, n_time = X_filled.shape
+
+        if score_mask is None:
+            score_mask = observed_mask
+        else:
+            score_mask = observed_mask & torch.as_tensor(score_mask, dtype=torch.bool, device=observed_mask.device)
 
         self.loss_history = {name: [] for name in self.loss_history}
         self.optimizer = self._make_optimizer(fix_w_mix=fix_w_mix, fix_w_demix=fix_w_demix, fix_w_alpha=fix_w_alpha)
@@ -2337,7 +2499,7 @@ class ConvAutoencoder(nn.Module):
             sources = self.extract_sources(X_filled)
             X_recon = self.reconstruct(sources)
 
-            total_loss, loss_dict = self.compute_losses(sources, X_recon, X_filled, observed_mask=observed_mask)
+            total_loss, loss_dict = self.compute_losses(sources, X_recon, X_filled, score_mask=score_mask)
             total_loss.backward()
             self.optimizer.step()
 
@@ -2359,7 +2521,7 @@ class ConvAutoencoder(nn.Module):
                 break
 
             if self.verbose and (iteration == 0 or (iteration + 1) % 100 == 0):
-                ev = self.calc_ev(X)
+                ev = self.calc_ev(X, score_mask=score_mask)
                 print("iter {:04d}: loss={:.6g}, recon={:.6g}, ev={:.4f}".format(
                     iteration + 1,
                     iter_diag["total"],
@@ -2383,6 +2545,22 @@ class ConvAutoencoder(nn.Module):
             self.W_mix.mul_(scale)
             self.W_demix.div_(scale)
 
+            return scale
+
+    def rescale_w_to_unit_variance(self, X: ArrayLike, score_mask=None) -> torch.Tensor:
+        """
+        Rescale the fitted filter pair to give unit-variance sources on X.
+        Return the per-source divisors, shaped (n_kernels, 1). Reconstruction
+        is preserved by multiplying mixing filters and dividing demixing filters.
+        """
+        with torch.no_grad():
+            X_filled, observed_mask = self._fill_missing(self._as_tensor(X))
+            if score_mask is not None:
+                observed_mask = observed_mask & torch.as_tensor(score_mask, dtype=torch.bool, device=X_filled.device)
+            H = self.extract_sources(X_filled)
+            _, scale = self.rescale_H(H, score_mask=observed_mask)
+            self.W_mix.mul_(scale.unsqueeze(-1))
+            self.W_demix.div_(scale.unsqueeze(-1))
             return scale
 
     def rescale_w_to_data(self, X):
@@ -2426,16 +2604,18 @@ class ConvAutoencoder(nn.Module):
             return G.detach().cpu().numpy()
 
     def get_W_demix(self) -> np.ndarray:
-        return self.W_demix.detach().cpu().numpy()
+        return self.W_demix.clone().detach().cpu().numpy()
 
     def get_W_mix(self) -> np.ndarray:
-        return self.W_mix.detach().cpu().numpy()
+        return self.W_mix.clone().detach().cpu().numpy()
 
-    def plot_templates(self, title='', dt=None):
+    def plot_templates(self, title='', dt=None, plot_demix=True):
         """Plot each template as region traces over its kernel window."""
 
         for j in range(2):
             if j == 0:
+                if not plot_demix:
+                    continue
                 plot_W = self.get_W_demix()
                 fig_title = 'Demixing Kernels. {}'.format(title)
             else:
