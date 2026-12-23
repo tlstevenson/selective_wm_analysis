@@ -194,6 +194,33 @@ __sess_independent_ranges = {
     130131: {'DMS': [[0,1401.5], [1401.7,1908.9]], 'TS': [[0,1625.5], [1625.6,1870.1], [1870.3,1988.2], [1988.3,2264.8], [2265,2677.5]]},
     130154: {'PL': [[0,3528], [3528.2]], 'NAc': [[0,3074.7], [3074.9,3525.9], [3526]], 'TS': [[0,3405.5], [3405.7,3622.9], [3623]]},
     130182: {'TS-R': [[0,3811.6], [3811.7]]},
+    130895: {'DLS-L': [[0,1203.1], [1203.2,3455.5], [3455.6]], 'DLS-R': [[0,3451.7], [3451.9]]},
+    130935: {'DLS-R': [[0,1180.7], [1180.8]]},
+    130973: {'DLS-L': [[0,2723], [2723.2]], 'NAc-L': [[0,3446.6], [3449.5]]},
+    130997: {'DLS-L': [[0,2529.3]]},
+    130942: {'NAc': [[0,1006.4]]},
+    131051: {'PL': [[0,1563.2], [1593.2]]},
+    131004: {'TS': [[0,3062.2], [3074]]},
+    130963: {'NAc': [[0,2788.7], [2789.1]]},
+    130980: {'NAc': [[0,1195.4], [1196.3, 1801.7], [1802.3]], 'PL': [[0,2538.2], [2538.4]]}, 
+    130911: {'DMS': [[0,2270.8], [2271, 2445.1], [2445.4]]} , 
+    130987: {'DLS': [[0,3070.5], [3070.8]]},
+    130970: {'DMS': [[0,2905.2], [2905.5]]},
+    130919: {'NAc': [[0,2388.3], [2388.7, 2550.3], [2550.7]]},
+    130950: {'NAc': [[0,2149.1], [2149.5]], 'TS': [[0,2072.9], [2073.1]]},
+    ######
+    131019: {'DMS': [[0,4221.73], [4222.1]]},
+    131078: {'DMS-L': [0,2860], 'TS-R': [0, 3339]},
+    131022: {'DMS-L': [0,3205], 'DMS-R': [[0, 459.4], [461.5, 1300.4], 
+                                          [1300.8, 2033.7], [2033.9, 3208]], 
+             'TS-R': [0, 2007]},
+    130972: {'DMS-R': [[0,312.9], [313.2, 1069]], 'TS-R': [0, 277]}, #DMS-L
+    130951: {'DMS-L': [[0,1789.4], [1789.7]], 'TS-R': [0, 1050], 
+             'TS-L': [[0,1790.7], [1790.9, 2706.3], [2706.6]]}, #DMS-R
+    130927: {'TS-R': [0, 1543],
+             'DMS-R': [[0, 897], [897.3, 1543.6], [1543.8]]}
+    
+    
                             }
 
 # Some sessions have dropout artifacts on some or all channels. These will be set to nan
@@ -258,6 +285,7 @@ __sess_dropouts = {
     129823: {'PL': [[138,138.3], [399.9,400.6]]},
     130130: {'NAc': [[3387.6,3387.9], [3388.8,3389.1]]},
     130154: {'NAc': [[3622.5,3622.8], [3684.5,3684.9]]},
+    130895: {'all': [885.6,886.9]}
                    }
 
 __sess_ignore = [100323, 101581, 116498, 116507]
@@ -1665,6 +1693,8 @@ class Alignment(StrEnum):
     cue_resp = 'norm_cue_resp'
     cue_reward = 'norm_cue_reward'
     cport_on_cpoke_in = 'norm_cport_on_cpoke'
+    context_cue = 'context_cue'
+    tone_end = 'end_tone'
 
 def get_align_title(align):
     match align:
@@ -1698,6 +1728,10 @@ def get_align_title(align):
             return 'Normalized Cue, Poke Out, Response & Reward'
         case Alignment.cport_on_cpoke_in:
             return 'Normalized Center Port On to Poke In'
+        case Alignment.context_cue:
+            return 'Context Cue'
+        case Alignment.tone_end:
+            return 'Tone End'
         case _:
             return align
 
@@ -1735,6 +1769,10 @@ def get_align_xlabel(align):
             return gen_norm_x_label.format('cue to reward')
         case Alignment.cport_on_cpoke_in:
             return gen_norm_x_label.format('center port on to poke')
+        case Alignment.context_cue:
+            return gen_x_label.format('context cue')
+        case Alignment.tone_end:
+            return gen_x_label.format('tone end')
 
 
 # %% Plot Image Saving/Loading Methods
@@ -1752,8 +1790,12 @@ def save_fig(fig, save_path, format='png', **kwargs):
     fig.savefig(save_path, **kwargs)
 
 
+# optional override for the base figure folder
+figure_base_path = None
+
 def get_base_figure_save_path():
-    # make sure subject id is a string
+    if not figure_base_path is None:
+        return figure_base_path
     return path.join(utils.get_user_home(), 'FP Images')
 
 
@@ -1768,7 +1810,7 @@ def get_figure_save_path(behavior, subj_ids, filename='', add_subpaths=None):
     return path.join(get_base_figure_save_path(), behavior, subj_ids, *add_subpaths, filename)
 
 
-def generate_figure_ppt(save_path, group_by=None, behaviors=None, subjects=None, alignments=None, filenames=None, signal_types=None):
+def generate_figure_ppt(save_path, group_by=None, behaviors=None, subjects=None, alignments=None, filenames=None, signal_types=None, image_title_groups=None):
     '''
     Generate a power point from saved figures for the specified behaviors, subjects, and alignments grouped by the provided ordering
 
@@ -1780,6 +1822,7 @@ def generate_figure_ppt(save_path, group_by=None, behaviors=None, subjects=None,
     behaviors : The behaviors to include in the powerpoint. The default is all behaviors.
     subjects : The subject ids to include in the powerpoint. The default is all subjects.
     alignments : The alignment points to include in the powerpoint. The default is all alignments.
+    image_title_groups : The groups whose labels are shown in the title of each image slide. The default is all groups.
 
     Returns
     -------
@@ -1844,14 +1887,14 @@ def generate_figure_ppt(save_path, group_by=None, behaviors=None, subjects=None,
     prs.slide_width = Inches(16)
     prs.slide_height = Inches(9)
 
-    __add_ppt_slides_recursive(prs, group_by, behaviors, subjects, alignments, filenames, 0)
+    __add_ppt_slides_recursive(prs, group_by, behaviors, subjects, alignments, filenames, 0, image_title_groups=image_title_groups)
 
     if not '.pptx' in save_path:
         save_path += '.pptx'
     prs.save(save_path)
 
 
-def __add_ppt_slides_recursive(prs, group_by, behaviors, subjects, alignments, filenames, level, level_titles=[]):
+def __add_ppt_slides_recursive(prs, group_by, behaviors, subjects, alignments, filenames, level, level_titles=[], image_title_groups=None):
 
     group = group_by[level]
     title_font_size = Pt(60 - 10*level)
@@ -1912,13 +1955,13 @@ def __add_ppt_slides_recursive(prs, group_by, behaviors, subjects, alignments, f
 
                 match group:
                     case 'behavior':
-                        __add_ppt_slides_recursive(prs, group_by, level_group, subjects, alignments, filenames, level+1, level_titles_copy)
+                        __add_ppt_slides_recursive(prs, group_by, level_group, subjects, alignments, filenames, level+1, level_titles_copy, image_title_groups)
                     case 'subject':
-                        __add_ppt_slides_recursive(prs, group_by, behaviors, level_group, alignments, filenames, level+1, level_titles_copy)
+                        __add_ppt_slides_recursive(prs, group_by, behaviors, level_group, alignments, filenames, level+1, level_titles_copy, image_title_groups)
                     case 'alignment':
-                        __add_ppt_slides_recursive(prs, group_by, behaviors, subjects, level_group, filenames, level+1, level_titles_copy)
+                        __add_ppt_slides_recursive(prs, group_by, behaviors, subjects, level_group, filenames, level+1, level_titles_copy, image_title_groups)
                     case 'filename':
-                        __add_ppt_slides_recursive(prs, group_by, behaviors, subjects, alignments, level_group, level+1, level_titles_copy)
+                        __add_ppt_slides_recursive(prs, group_by, behaviors, subjects, alignments, level_group, level+1, level_titles_copy, image_title_groups)
 
     else:
         # we are at the lowest level so we need to start adding slides
@@ -1967,7 +2010,11 @@ def __add_ppt_slides_recursive(prs, group_by, behaviors, subjects, alignments, f
                 layout = prs.slide_layouts[5] # title only
                 slide = prs.slides.add_slide(layout)
                 title = slide.shapes.title
-                title.text = ', '.join(level_titles_copy)
+                if image_title_groups is None:
+                    title.text = ', '.join(level_titles_copy)
+                else:
+                    # only show the titles of the given groups
+                    title.text = ', '.join([t for g, t in zip(group_by, level_titles_copy) if g in image_title_groups])
                 title.text_frame.paragraphs[0].font.size = title_font_size
                 # need to reset the height and top after changing width and left
                 title_height = title.height
